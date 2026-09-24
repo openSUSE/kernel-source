@@ -14,6 +14,10 @@ def testdir():
     return Path(__file__).parent
 
 
+def kutildir():
+    return testdir() / 'kutil'
+
+
 # from http://www.pygit2.org/recipes/git-show.html
 class FixedOffset(datetime.tzinfo):
     """Fixed offset in minutes east from UTC."""
