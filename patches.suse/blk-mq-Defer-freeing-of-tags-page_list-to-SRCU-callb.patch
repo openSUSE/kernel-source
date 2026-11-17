@@ -1,0 +1,169 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ming Lei <ming.lei@redhat.com>
+Date: Sat, 30 Aug 2025 10:18:21 +0800
+Subject: blk-mq: Defer freeing of tags page_list to SRCU callback
+Patch-mainline: v6.18-rc1
+Git-commit: ad0d05dbddc1bf86e92220fea873176de6b12f78
+References: bsc#1289565
+
+Tag iterators can race with the freeing of the request pages(tags->page_list),
+potentially leading to use-after-free issues.
+
+Defer the freeing of the page list and the tags structure itself until
+after an SRCU grace period has passed. This ensures that any concurrent
+tag iterators have completed before the memory is released. With this
+way, we can replace the big tags->lock in tags iterator code path with
+srcu for solving the issue.
+
+This is achieved by:
+- Adding a new `srcu_struct tags_srcu` to `blk_mq_tag_set` to protect
+  tag map iteration.
+- Adding an `rcu_head` to `struct blk_mq_tags` to be used with
+  `call_srcu`.
+- Moving the page list freeing logic and the `kfree(tags)` call into a
+  new callback function, `blk_mq_free_tags_callback`.
+- In `blk_mq_free_tags`, invoking `call_srcu` to schedule the new
+  callback for deferred execution.
+
+The read-side protection for the tag iterators will be added in a
+subsequent patch.
+
+Reviewed-by: Hannes Reinecke <hare@suse.de>
+Reviewed-by: Yu Kuai <yukuai3@huawei.com>
+Signed-off-by: Ming Lei <ming.lei@redhat.com>
+Reviewed-by: Martin K. Petersen <martin.petersen@oracle.com>
+Signed-off-by: Jens Axboe <axboe@kernel.dk>
+
+[ bdas: SLE15-SP5 has kABI constraints on struct blk_mq_tag_set, so instead
+  of embedding a per tag set srcu_struct "tags_srcu", use the single global
+  blk_mq_tags_srcu introduced upstream by e1c51edd6a57 ("blk-mq: share one
+  tags_srcu instance across all tag sets"). ]
+[ bdas: blk_mq_free_tags() does not take the tag set in SLE15-SP5, which
+  the global SRCU instance makes unnecessary. ]
+Signed-off-by: Brahmajit Das <bdas@suse.de>
+---
+ block/blk-mq-tag.c     | 32 +++++++++++++++++++++++++++++++-
+ block/blk-mq-tag.h     |  2 ++
+ block/blk-mq.c         | 16 ++++------------
+ include/linux/blk-mq.h |  1 +
+ 4 files changed, 38 insertions(+), 13 deletions(-)
+
+diff --git a/block/blk-mq-tag.c b/block/blk-mq-tag.c
+index a73b79949495..9c730c70b18d 100644
+--- a/block/blk-mq-tag.c
++++ b/block/blk-mq-tag.c
+@@ -8,12 +8,23 @@
+  */
+ #include <linux/kernel.h>
+ #include <linux/module.h>
++#include <linux/slab.h>
++#include <linux/mm.h>
++#include <linux/kmemleak.h>
++#include <linux/srcu.h>
+ 
+ #include <linux/blk-mq.h>
+ #include <linux/delay.h>
+ #include "blk.h"
+ #include "blk-mq.h"
+ #include "blk-mq-sched.h"
++
++/*
++ * Protects tag iteration against the deferred freeing of tags->page_list and
++ * flush queues. The callbacks touch neither the tag set nor driver code, so
++ * one global instance is enough and freeing a tag set needn't wait for them.
++ */
++DEFINE_SRCU(blk_mq_tags_srcu);
+ #include "blk-mq-tag.h"
+ 
+ /*
+@@ -588,11 +599,30 @@ struct blk_mq_tags *blk_mq_init_tags(unsigned int total_tags,
+ 	return tags;
+ }
+ 
++static void blk_mq_free_tags_callback(struct rcu_head *head)
++{
++	struct blk_mq_tags *tags = container_of(head, struct blk_mq_tags,
++						rcu_head);
++	struct page *page;
++
++	while (!list_empty(&tags->page_list)) {
++		page = list_first_entry(&tags->page_list, struct page, lru);
++		list_del_init(&page->lru);
++		/*
++		 * Remove kmemleak object previously allocated in
++		 * blk_mq_alloc_rqs().
++		 */
++		kmemleak_free(page_address(page));
++		__free_pages(page, page->private);
++	}
++	kfree(tags);
++}
++
+ void blk_mq_free_tags(struct blk_mq_tags *tags)
+ {
+ 	sbitmap_queue_free(&tags->bitmap_tags);
+ 	sbitmap_queue_free(&tags->breserved_tags);
+-	kfree(tags);
++	call_srcu(&blk_mq_tags_srcu, &tags->rcu_head, blk_mq_free_tags_callback);
+ }
+ 
+ int blk_mq_tag_update_depth(struct blk_mq_hw_ctx *hctx,
+diff --git a/block/blk-mq-tag.h b/block/blk-mq-tag.h
+index 5668e28be0b7..9dbe267e64be 100644
+--- a/block/blk-mq-tag.h
++++ b/block/blk-mq-tag.h
+@@ -8,6 +8,8 @@ extern struct blk_mq_tags *blk_mq_init_tags(unsigned int nr_tags,
+ 					unsigned int reserved_tags,
+ 					int node, int alloc_policy);
+ extern void blk_mq_free_tags(struct blk_mq_tags *tags);
++
++extern struct srcu_struct blk_mq_tags_srcu;
+ extern int blk_mq_init_bitmaps(struct sbitmap_queue *bitmap_tags,
+ 			       struct sbitmap_queue *breserved_tags,
+ 			       unsigned int queue_depth,
+diff --git a/block/blk-mq.c b/block/blk-mq.c
+index 468ac2ee86df..5df4d5572441 100644
+--- a/block/blk-mq.c
++++ b/block/blk-mq.c
+@@ -3104,7 +3104,6 @@ void blk_mq_free_rqs(struct blk_mq_tag_set *set, struct blk_mq_tags *tags,
+ 		     unsigned int hctx_idx)
+ {
+ 	struct blk_mq_tags *drv_tags;
+-	struct page *page;
+ 
+ 	if (list_empty(&tags->page_list))
+ 		return;
+@@ -3128,17 +3127,10 @@ void blk_mq_free_rqs(struct blk_mq_tag_set *set, struct blk_mq_tags *tags,
+ 	}
+ 
+ 	blk_mq_clear_rq_mapping(drv_tags, tags);
+-
+-	while (!list_empty(&tags->page_list)) {
+-		page = list_first_entry(&tags->page_list, struct page, lru);
+-		list_del_init(&page->lru);
+-		/*
+-		 * Remove kmemleak object previously allocated in
+-		 * blk_mq_alloc_rqs().
+-		 */
+-		kmemleak_free(page_address(page));
+-		__free_pages(page, page->private);
+-	}
++	/*
++	 * Free request pages in SRCU callback, which is called from
++	 * blk_mq_free_tags().
++	 */
+ }
+ 
+ void blk_mq_free_rq_map(struct blk_mq_tags *tags)
+diff --git a/include/linux/blk-mq.h b/include/linux/blk-mq.h
+index 5aaab32acfd0..8ba69a6cc4a3 100644
+--- a/include/linux/blk-mq.h
++++ b/include/linux/blk-mq.h
+@@ -748,6 +748,7 @@ struct blk_mq_tags {
+ 	 * request pool
+ 	 */
+ 	spinlock_t lock;
++	struct rcu_head rcu_head;
+ };
+ 
+ static inline struct request *blk_mq_tag_to_rq(struct blk_mq_tags *tags,
