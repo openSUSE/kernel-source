@@ -196,8 +196,7 @@ class TestMergeTool(unittest.TestCase):
                                           "series.conf",), cwd=self.ks_dir, env=self.env)
         self.assertEqual(retval.decode().strip(), "M  series.conf")
 
-    @unittest.skipIf(sys.version_info < (3, 6), "python before 3.6 not supported, pygit2 features")
-    def test_moved_driver(self):
+    def _setup_merge_driver(self):
         # configure series_merge_tool as a merge driver instead of a
         # mergetool, mirroring scripts/extra-gitconfig and
         # scripts/install-git-drivers
@@ -211,6 +210,9 @@ class TestMergeTool(unittest.TestCase):
         (self.ks_dir / '.git' / 'info' / 'attributes').write_text(
             "series.conf\tmerge=git-sort\n")
 
+    @unittest.skipIf(sys.version_info < (3, 6), "python before 3.6 not supported, pygit2 features")
+    def test_moved_driver(self):
+        self._setup_merge_driver()
         names = self._build_moved_scenario()
 
         # the merge driver is invoked automatically and resolves the
