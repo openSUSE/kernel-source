@@ -91,6 +91,12 @@ class TestMergeTool(unittest.TestCase):
         shutil.rmtree(self.env["LINUX_GIT"])
         shutil.rmtree(self.ks_dir)
 
+    def _format_patch(self, name, mainline=None):
+        return tests_support.format_patch(
+                    self.repo.get(self.commits[name]), mainline=mainline,
+                    directory=self.patch_dir)
+
+
 
     def _build_moved_scenario(self):
         """
@@ -104,12 +110,8 @@ class TestMergeTool(unittest.TestCase):
         names = {}
 
         # local branch
-        names["mainline 0"] = tests_support.format_patch(
-            self.repo.get(self.commits["mainline 0"]), mainline="v0",
-            directory=self.patch_dir)
-        names["mainline 1"] = tests_support.format_patch(
-            self.repo.get(self.commits["mainline 1"]),
-            directory=self.patch_dir)
+        names["mainline 0"] = self._format_patch("mainline 0", mainline="v0")
+        names["mainline 1"] = self._format_patch("mainline 1")
 
         (self.ks_dir / 'series.conf').write_text(
             tests_support.format_series((
@@ -126,9 +128,7 @@ class TestMergeTool(unittest.TestCase):
         subprocess.check_call(("git", "commit", "-m", "mainline 0",),
                               cwd=self.ks_dir, env=self.env, stdout=subprocess.DEVNULL)
 
-        names["mainline 2"] = tests_support.format_patch(
-            self.repo.get(self.commits["mainline 2"]), mainline="v0",
-            directory=self.patch_dir)
+        names["mainline 2"] = self._format_patch("mainline 2", mainline="v0")
 
         (self.ks_dir / 'series.conf').write_text(
             tests_support.format_series((
@@ -149,9 +149,7 @@ class TestMergeTool(unittest.TestCase):
         # remote branch
         subprocess.check_call(("git", "checkout", "-q", "-b", "other",
                                "HEAD^",), cwd=self.ks_dir, env=self.env)
-        names["mainline 1"] = tests_support.format_patch(
-            self.repo.get(self.commits["mainline 1"]), mainline="v0",
-            directory=self.patch_dir)
+        names["mainline 1"] = self._format_patch("mainline 1", mainline="v0")
 
         (self.ks_dir / 'series.conf').write_text(
             tests_support.format_series((
