@@ -27,6 +27,11 @@ import ssl
 import sys
 import os
 
+from tests import support
+
+API_DIR = support.testdir() / 'api'
+KUTIL_DIR = support.kutildir()
+
 def cookies_to_dict(cookies):
     res = {}
     for k in cookies.keys():
@@ -158,8 +163,8 @@ class ServerThread():
         self.httpd.socket = self.get_ssl_context().wrap_socket(self.httpd.socket, server_side=True)
 
     def get_ssl_context(self):
-        self.servercert = 'tests/api/certificate.pem'
-        self.serverkey = 'tests/api/certkey.pem'
+        self.servercert = API_DIR / 'certificate.pem'
+        self.serverkey = API_DIR / 'certkey.pem'
 
         if hasattr(ssl, 'PROTOCOL_TLS_SERVER'):
             proto = ssl.PROTOCOL_TLS_SERVER
@@ -333,6 +338,8 @@ class TestMisc(unittest.TestCase):
                 ]
         for data, result in testdata:
             self.assertEqual(process_scmsync(data), result)
+            result.api
+            result.subdir
         for data in testexcept:
             self.assertRaises(RuntimeError, process_scmsync, data)
 
@@ -359,14 +366,14 @@ class TestTea(APITest):
         self.tmpdir = None
 
     def test_config_search(self):
-        st = ServerThread('tests/api/user')
+        st = ServerThread(API_DIR / 'user')
         st.start_server(teaconfig=self.config)
         os.environ['HOME'] = self.tmpdir.name
         with self.assertRaisesRegex(RuntimeError, '^Error loading gitea-tea configuration file .*[.]config/tea/config.yml:'):
             api = TeaAPI(st.url(), ca=st.servercert)
         os.makedirs(os.path.join(self.tmpdir.name, '.config/tea'), exist_ok=True)
         home_config = os.path.join(self.tmpdir.name, '.config/tea/config.yml')
-        shutil.copy('tests/api/binary_garbage', home_config)
+        shutil.copy(API_DIR / 'binary_garbage', home_config)
         with self.assertRaisesRegex(RuntimeError, '^Error loading gitea-tea configuration file .* unacceptable character'):
             api = TeaAPI(st.url(), ca=st.servercert)
         shutil.copy('/dev/null', home_config)
@@ -385,14 +392,14 @@ class TestTea(APITest):
         self.assertTrue(st.data_consumed)
 
     def test_url_trailing_slash(self):
-        st = ServerThread('tests/api/user')
+        st = ServerThread(API_DIR / 'user')
         st.start_server(teaconfig=self.config)
         api = TeaAPI(st.url() + '/', config=self.config, ca=st.servercert)
         self.assertEqual(api.get_user(), 'michals')
         self.assertTrue(st.data_consumed)
 
     def test_config_trailing_slash(self):
-        st = ServerThread('tests/api/user')
+        st = ServerThread(API_DIR / 'user')
         st.start_server(teaconfig=self.config)
         with open(self.config, 'r') as f:
             config = yaml.safe_load(f)
@@ -412,7 +419,7 @@ class TestTea(APITest):
             self.assertTrue(st.data_consumed)
             st.stop_server()
             self.assertEqual(api.get_user(), 'michals')  # cached value, no server comm
-        self.log_cycle(test_fn, 'tests/api/user')
+        self.log_cycle(test_fn, API_DIR / 'user')
 
     def test_list_repos(self):
         def test_fn(inlog, outlog):
@@ -423,7 +430,7 @@ class TestTea(APITest):
             self.assertEqual(list(api.list_repos('kernelbugs').keys()), reference)
             self.assertTrue(st.data_consumed)
             st.stop_server()
-        self.log_cycle(test_fn, 'tests/api/list_repos')
+        self.log_cycle(test_fn, API_DIR / 'list_repos')
 
     def test_gitattr_up_to_date(self):
         def test_fn(inlog, outlog):
@@ -432,7 +439,7 @@ class TestTea(APITest):
             api = TeaAPI(st.url(), config=self.config, ca=st.servercert, logfile=outlog)
             api.update_gitattr('michals', 'testrepo', 'testbranch')
             self.assertTrue(st.data_consumed)
-        self.log_cycle(test_fn, 'tests/api/gitattr_up_to_date')
+        self.log_cycle(test_fn, API_DIR / 'gitattr_up_to_date')
 
     def test_file_up_to_date(self):
         def test_fn(inlog, outlog):
@@ -444,7 +451,7 @@ foobar
 *.tar.bz2 filter=lfs diff=lfs merge=lfs -text
 ''')
             self.assertTrue(st.data_consumed)
-        self.log_cycle(test_fn, 'tests/api/gitattr_up_to_date')
+        self.log_cycle(test_fn, API_DIR / 'gitattr_up_to_date')
 
     def test_gitattr_nonexistent_file(self):
         def test_fn(inlog, outlog):
@@ -453,7 +460,7 @@ foobar
             api = TeaAPI(st.url(), config=self.config, ca=st.servercert, logfile=outlog)
             api.update_gitattr('michals', 'testrepo', 'testbranch')
             self.assertTrue(st.data_consumed)
-        self.log_cycle(test_fn, 'tests/api/gitattr_nonexistent_file')
+        self.log_cycle(test_fn, API_DIR / 'gitattr_nonexistent_file')
 
     def test_file_nonexistent(self):
         def test_fn(inlog, outlog):
@@ -464,7 +471,7 @@ foobar
 *.tar.?z filter=lfs diff=lfs merge=lfs -text
 ''')
             self.assertTrue(st.data_consumed)
-        self.log_cycle(test_fn, 'tests/api/gitattr_nonexistent_file')
+        self.log_cycle(test_fn, API_DIR / 'gitattr_nonexistent_file')
 
     def test_gitattr_needs_update(self):
         def test_fn(inlog, outlog):
@@ -473,7 +480,7 @@ foobar
             api = TeaAPI(st.url(), config=self.config, ca=st.servercert, logfile=outlog)
             api.update_gitattr('michals', 'testrepo', 'testbranch')
             self.assertTrue(st.data_consumed)
-        self.log_cycle(test_fn, 'tests/api/gitattr_needs_update')
+        self.log_cycle(test_fn, API_DIR / 'gitattr_needs_update')
 
     def test_file_needs_update(self):
         def test_fn(inlog, outlog):
@@ -485,7 +492,7 @@ foobar
 *.tar.bz2 filter=lfs diff=lfs merge=lfs -text
 ''')
             self.assertTrue(st.data_consumed)
-        self.log_cycle(test_fn, 'tests/api/gitattr_needs_update')
+        self.log_cycle(test_fn, API_DIR / 'gitattr_needs_update')
 
     def test_file_needs_update_incomplete(self):
         def test_fn(inlog, outlog):
@@ -495,7 +502,7 @@ foobar
             api.update_file('michals', 'testrepo', 'testbranch', '.gitattributes', '''*.tar.?z filter=lfs diff=lfs merge=lfs -text
 foobar''')
             self.assertEqual(st.data_consumed, not outlog)  # the refreshed log now reflects the actual operation
-        self.log_cycle(test_fn, 'tests/api/gitattr_needs_update')
+        self.log_cycle(test_fn, API_DIR / 'gitattr_needs_update')
 
     def test_gitattr_nonexistent_repo(self):
         def test_fn(inlog, outlog):
@@ -505,16 +512,16 @@ foobar''')
             with self.assertRaisesRegex(APIError, '/api/v1/repos/michals/testrepo/contents/.gitattributes POST 404 Not Found'):
                 api.update_gitattr('michals', 'testrepo', 'testbranch')
             self.assertTrue(st.data_consumed)
-        self.log_cycle(test_fn, 'tests/api/gitattr_nonexistent_repo')
+        self.log_cycle(test_fn, API_DIR / 'gitattr_nonexistent_repo')
 
     def test_content_update(self):
         def test_fn(inlog, outlog):
             st = ServerThread(inlog)
             st.start_server(teaconfig=self.config)
             api = TeaAPI(st.url(), config=self.config, ca=st.servercert, logfile=outlog)
-            api.update_content('michals', 'testrepo', 'testbranch', 'tests/api/content/update', 'Update flies')
+            api.update_content('michals', 'testrepo', 'testbranch', str(API_DIR / 'content/update'), 'Update flies')
             self.assertTrue(st.data_consumed)
-        self.log_cycle(test_fn, 'tests/api/update_content')
+        self.log_cycle(test_fn, API_DIR / 'update_content')
 
     def test_create_or_reset_branch(self):
         def test_fn(inlog, outlog):
@@ -523,7 +530,7 @@ foobar''')
             api = TeaAPI(st.url(), config=self.config, ca=st.servercert, logfile=outlog)
             api.create_or_reset_branch('michals', 'testrepo', 'downstream', 'testbranch', '60298bc4bf915a41f8f16f64d05a4125b434ca63112c53ba6779b039123c6db6', True)
             self.assertTrue(st.data_consumed)
-        self.log_cycle(test_fn, 'tests/api/branch_new')
+        self.log_cycle(test_fn, API_DIR / 'branch_new')
 
         def test_fn(inlog, outlog):
             st = ServerThread(inlog)
@@ -531,7 +538,7 @@ foobar''')
             api = TeaAPI(st.url(), config=self.config, ca=st.servercert, logfile=outlog)
             api.create_or_reset_branch('michals', 'testrepo', 'downstream', 'testbranch', '60298bc4bf915a41f8f16f64d05a4125b434ca63112c53ba6779b039123c6db6', True)
             self.assertTrue(st.data_consumed)
-        self.log_cycle(test_fn, 'tests/api/branch_up_to_date')
+        self.log_cycle(test_fn, API_DIR / 'branch_up_to_date')
 
         def test_fn(inlog, outlog):
             st = ServerThread(inlog)
@@ -539,7 +546,7 @@ foobar''')
             api = TeaAPI(st.url(), config=self.config, ca=st.servercert, logfile=outlog)
             api.create_or_reset_branch('michals', 'testrepo', 'downstream', 'testbranch', 'a0156cd1f6cc836cec02b406a8c5154311bcd800e431a4092e5b59f611049ee4', False)
             self.assertTrue(st.data_consumed)
-        self.log_cycle(test_fn, 'tests/api/branch_no_roll')
+        self.log_cycle(test_fn, API_DIR / 'branch_no_roll')
 
         def test_fn(inlog, outlog):
             st = ServerThread(inlog)
@@ -547,7 +554,7 @@ foobar''')
             api = TeaAPI(st.url(), config=self.config, ca=st.servercert, logfile=outlog)
             api.create_or_reset_branch('michals', 'testrepo', 'downstream', 'testbranch', 'a0156cd1f6cc836cec02b406a8c5154311bcd800e431a4092e5b59f611049ee4', True)
             self.assertTrue(st.data_consumed)
-        self.log_cycle(test_fn, 'tests/api/branch_roll_forward')
+        self.log_cycle(test_fn, API_DIR / 'branch_roll_forward')
 
 
 @unittest.skipIf(sys.version_info < (3, 6), 'This code uses type annotations, python 3.6+ required to parse')
@@ -556,7 +563,7 @@ class TestOBS(APITest):
         self.tmpdir = tempfile.TemporaryDirectory()
         self.config = os.path.join(self.tmpdir.name, 'oscrc')
         self.cookiejar = os.path.join(self.tmpdir.name, 'cookiejar')
-        st = ServerThread('tests/api/obsapi_log_in')
+        st = ServerThread(API_DIR / 'obsapi_log_in')
         st.start_server(obsconfig=self.config)
         api = OBSAPI(st.url(), config=self.config, cookiejar=self.cookiejar, ca=st.servercert)
         api.check_login()
@@ -568,14 +575,14 @@ class TestOBS(APITest):
         self.tmpdir = None
 
     def test_config_search(self):
-        st = ServerThread('tests/api/obsapi_basic')
+        st = ServerThread(API_DIR / 'obsapi_basic')
         st.start_server(obsconfig=self.config)
         os.environ['HOME'] = self.tmpdir.name
         with self.assertRaisesRegex(RuntimeError, '^Could not find an osc configuration file in .*[.]oscrc .*[.]config/osc/oscrc'):
             api = OBSAPI(st.url(), ca=st.servercert)
         os.makedirs(os.path.join(self.tmpdir.name, '.config/osc'), exist_ok=True)
         home_config = os.path.join(self.tmpdir.name, '.config/osc/oscrc')
-        shutil.copy('tests/api/binary_garbage', home_config)
+        shutil.copy(API_DIR / 'binary_garbage', home_config)
         with self.assertRaisesRegex(RuntimeError, '^Error loading osc configuration file .*[.]config/osc/oscrc .* codec can\'t decode byte'):
             api = OBSAPI(st.url(), ca=st.servercert)
         shutil.copy('/dev/null', os.path.join(self.tmpdir.name, '.oscrc'))
@@ -584,7 +591,7 @@ class TestOBS(APITest):
         shutil.copy(self.config, os.path.join(self.tmpdir.name, '.oscrc'))
         os.makedirs(os.path.join(self.tmpdir.name, '.local/state/osc'), exist_ok=True)
         home_cookiejar = os.path.join(self.tmpdir.name, '.local/state/osc/cookiejar')
-        shutil.copy('tests/api/binary_garbage', home_cookiejar)
+        shutil.copy(API_DIR / 'binary_garbage', home_cookiejar)
         with self.assertRaisesRegex(RuntimeError, '^Error loading cookies: .* codec can\'t decode byte'):
             api = OBSAPI(st.url(), ca=st.servercert)
         shutil.copy(self.cookiejar, home_cookiejar)
@@ -593,7 +600,7 @@ class TestOBS(APITest):
         self.assertTrue(st.data_consumed)
 
     def test_config_passw(self):
-        st = ServerThread('tests/api/obsapi_basic')
+        st = ServerThread(API_DIR / 'obsapi_basic')
         st.start_server(obsconfig=self.config)
         os.environ['HOME'] = self.tmpdir.name
         os.makedirs(os.path.join(self.tmpdir.name, '.config/osc'), exist_ok=True)
@@ -640,14 +647,14 @@ class TestOBS(APITest):
         self.assertEqual(api.passw, passw)
 
     def test_url_trailing_slash(self):
-        st = ServerThread('tests/api/obsapi_basic')
+        st = ServerThread(API_DIR / 'obsapi_basic')
         st.start_server(obsconfig=self.config)
         api = OBSAPI(st.url() + '/', config=self.config, cookiejar=self.cookiejar, ca=st.servercert)
         api.check_login()
         self.assertTrue(st.data_consumed)
 
     def test_config_trailing_slash(self):
-        st = ServerThread('tests/api/obsapi_basic')
+        st = ServerThread(API_DIR / 'obsapi_basic')
         st.start_server(obsconfig=self.config)
         config = configparser.ConfigParser(delimiters=('='), interpolation=None, default_section=None)
         config.read(self.config)
@@ -669,10 +676,10 @@ class TestOBS(APITest):
             api = OBSAPI(st.url(), config=self.config, cookiejar=self.cookiejar, ca=st.servercert, logfile=outlog)
             api.check_login()
             self.assertTrue(st.data_consumed)
-        self.log_cycle(test_fn, 'tests/api/obsapi_basic')
+        self.log_cycle(test_fn, API_DIR / 'obsapi_basic')
 
     def test_SSL(self):
-        st = ServerThread('tests/api/obsapi_basic')
+        st = ServerThread(API_DIR / 'obsapi_basic')
         st.start_server(obsconfig=self.config)
         api = OBSAPI(st.url(), config=self.config, cookiejar=self.cookiejar)
         with self.assertRaisesRegex(Exception, 'certificate verify failed'):
@@ -687,14 +694,14 @@ class TestOBS(APITest):
             api = OBSAPI(st.url(), config=self.config, cookiejar=self.cookiejar, ca=st.servercert, logfile=outlog)
             api.check_login()
             self.assertTrue(st.data_consumed)
-        self.log_cycle(test_fn, 'tests/api/obsapi_log_in')
+        self.log_cycle(test_fn, API_DIR / 'obsapi_log_in')
 
     def copy_key(self):
         # permissions not stored exactly in git, ssh refuses to read 644 files
         key = os.path.join(self.tmpdir.name, 'testkey')
-        shutil.copy('tests/api/testkey', key)
+        shutil.copy(API_DIR / 'testkey', key)
         os.chmod(key, 0o600)
-        shutil.copy('tests/api/testkey.pub', os.path.join(self.tmpdir.name, 'testkey.pub'))
+        shutil.copy(API_DIR / 'testkey.pub', os.path.join(self.tmpdir.name, 'testkey.pub'))
         config = configparser.ConfigParser(delimiters=('='), interpolation=None)
         config.read(self.config)
         config[config.sections()[0]]['sshkey'] = os.path.abspath(key)
@@ -720,7 +727,7 @@ class TestOBS(APITest):
             api = OBSAPI(st.url(), config=self.config, cookiejar=self.cookiejar, ca=st.servercert, logfile=outlog)
             api.check_login()
             self.assertTrue(st.data_consumed)
-        self.log_cycle(test_fn, 'tests/api/obsapi_log_in_ssh')
+        self.log_cycle(test_fn, API_DIR / 'obsapi_log_in_ssh')
 
     def test_missing_key(self):
         st = ServerThread('/dev/null')
@@ -732,7 +739,7 @@ class TestOBS(APITest):
                 OBSAPI(st.url(), config=self.config, cookiejar=self.cookiejar, ca=st.servercert)
 
     def test_invalid_key(self):
-        st = ServerThread('tests/api/obsapi_log_in_ssh')
+        st = ServerThread(API_DIR / 'obsapi_log_in_ssh')
         st.start_server(obsconfig=self.config)
         key = self.copy_key()
         os.truncate(key, 0)
@@ -742,7 +749,7 @@ class TestOBS(APITest):
         self.assertFalse(st.data_consumed)
 
     def test_not_configured_key(self):
-        st = ServerThread('tests/api/obsapi_log_in_ssh')
+        st = ServerThread(API_DIR / 'obsapi_log_in_ssh')
         st.start_server(obsconfig=self.config)
         api = OBSAPI(st.url(), config=self.config, cookiejar=self.cookiejar, ca=st.servercert)
         re = '''^Authentication required but no usable credentials found
@@ -761,7 +768,7 @@ Available credentials:  password: True  SSH key: False$'''
                              PkgRepo(api='https://src.suse.de', org='pool', repo='kernel-source-azure', branch='slfo-1.2',
                                      commit='b20dbdf296c74a2897e61205e5c9edcb7f85340ede6bbfd18c05dbfce87c267b'))
             self.assertTrue(st.data_consumed)
-        self.log_cycle(test_fn, 'tests/api/obsapi_pkgrepo')
+        self.log_cycle(test_fn, API_DIR / 'obsapi_pkgrepo')
 
     def test_pkgrepo_default(self):
         def test_fn(inlog, outlog):
@@ -771,7 +778,7 @@ Available credentials:  password: True  SSH key: False$'''
             self.assertEqual(api.package_repo('SUSE:SLE-15-SP7:GA', 'kernel-source-azure'),
                              PkgRepo(api=st.url(), org='pool', repo='kernel-source-azure', branch=None, commit=None))
             self.assertTrue(st.data_consumed)
-        self.log_cycle(test_fn, 'tests/api/obsapi_pkgrepo_no_scmsync')
+        self.log_cycle(test_fn, API_DIR / 'obsapi_pkgrepo_no_scmsync')
 
         def test_fn(inlog, outlog):
             st = ServerThread(inlog)
@@ -780,7 +787,7 @@ Available credentials:  password: True  SSH key: False$'''
             self.assertEqual(api.package_repo('SUSE:SLFO:1.2', 'kernel-source-foobar'),
                              PkgRepo(api=st.url(), org='pool', repo='kernel-source-foobar', branch=None, commit=None))
             self.assertTrue(st.data_consumed)
-        self.log_cycle(test_fn, 'tests/api/obsapi_pkgrepo_nonexistent_pkg')
+        self.log_cycle(test_fn, API_DIR / 'obsapi_pkgrepo_nonexistent_pkg')
 
     def test_project_exists(self):
         def test_fn(inlog, outlog):
@@ -789,7 +796,7 @@ Available credentials:  password: True  SSH key: False$'''
             api = OBSAPI(st.url(), config=self.config, cookiejar=self.cookiejar, ca=st.servercert, logfile=outlog)
             self.assertTrue(api.project_exists('Kernel:HEAD'))
             self.assertFalse(api.project_exists('nonexistent'))
-        self.log_cycle(test_fn, 'tests/api/obsapi_project_exists')
+        self.log_cycle(test_fn, API_DIR / 'obsapi_project_exists')
 
     def test_list_projects(self):
         def test_fn(inlog, outlog):
@@ -799,7 +806,7 @@ Available credentials:  password: True  SSH key: False$'''
             self.assertEqual(api.list_projects(),
                     ['AlmaLinux:10', 'AlmaLinux:8', 'AlmaLinux:9', 'Alpine:Edge', 'Alpine:Latest', 'Amazon:AL2023', 'Apache', 'Apache:MirrorBrain', 'Apache:MirrorBrain:development', 'Apache:Modules', 'zypp:SLE-15-SP7-Branch', 'zypp:TEST', 'zypp:TW', 'zypp:ci', 'zypp:ci:libzypp', 'zypp:ci:zypper', 'zypp:jezypp', 'zypp:jezypp:SuSE-RES-8-Branch', 'zypp:jezypp:SuSE-RES-9-Branch', 'zypp:plugins'])
             self.assertTrue(st.data_consumed)
-        self.log_cycle(test_fn, 'tests/api/obsapi_list_projects')
+        self.log_cycle(test_fn, API_DIR / 'obsapi_list_projects')
 
     def test_list_packages(self):
         def test_fn(inlog, outlog):
@@ -809,7 +816,7 @@ Available credentials:  password: True  SSH key: False$'''
             self.assertEqual(api.list_project_packages('Kernel:tools'),
                     ['ShellCheck', 'bash-git-prompt', 'bison', 'boottest-ramdisk', 'boottest-ramdisk-12', 'boottest-ramdisk-15', 'boottest-ramdisk-16', 'boottest-ramdisk-16.ARM', 'boottest-ramdisk-16.PowerPC', 'capstone', 'container-base', 'cross-aarch64-gcc48', 'cross-armv7hl-gcc48', 'cross-binutils', 'cross-gcc13', 'cross-gcc14', 'cross-gcc15', 'cross-gcc48', 'cross-gcc7', 'cross-ia64-gcc48', 'cross-ppc64-gcc48', 'cross-ppc64le-gcc48', 'cross-s390x-gcc48', 'cross-x86_64-gcc48', 'dwarves.Factory', 'elfutils', 'elfutils.Factory', 'gcc13', 'gcc13.build', 'gcc14', 'gcc14.build', 'gcc15', 'gcc48', 'gcc6', 'gcc7.build', 'git', 'git-credential-oauth', 'git-fixes', 'git-lfs', 'go1.12', 'go1.14', 'go1.4', 'golang-github-cpuguy83-go-md2man', 'golang-packaging', 'grub2', 'http-parser', 'kbuild-gcc', 'kbuild-support', 'kcov', 'kernel-install-tools', 'kernel-obs-build', 'kernel-source-component', 'libcontainers-common', 'libgit2', 'libgit2.1.7', 'libgit2.1.9', 'libssh2_org', 'liburing2', 'lua-alt-getopt', 'lua-argparse', 'lua-busted', 'lua-cliargs', 'lua-compat-5.3', 'lua-dkjson', 'lua-inspect', 'lua-jsregexp', 'lua-ldoc', 'lua-loadkit', 'lua-lpeg', 'lua-lua-ev', 'lua-luacheck', 'lua-luafilesystem', 'lua-luarocks', 'lua-luassert', 'lua-luasystem', 'lua-luaterm', 'lua-macros', 'lua-markdown', 'lua-mediator_lua', 'lua-moonscript', 'lua-penlight', 'lua-say', 'lua-serpent', 'lua-shell-games', 'lua-tl', 'lua53', 'lua54', 'memory-constraints', 'obs-service-kiwi_metainfo_helper', 'patchtools', 'perl-Text-Markdown', 'pesign-obs-integration', 'python-augeas', 'python-augeas.3.11', 'python-cffi', 'python-mypy', 'python-pygit2', 'python-pygit2.3.11', 'python-typed-ast', 'python36', 'qemu', 'quickjs', 'quilt', 'rapidquilt', 'rpmdevtools', 'rust', 'skopeo', 'suse-add-cves', 'suse-get-maintainers', 'suse-kabi-tools', 'uki-tool', 'umoci', 'zstd'])
             self.assertTrue(st.data_consumed)
-        self.log_cycle(test_fn, 'tests/api/obsapi_list_packages')
+        self.log_cycle(test_fn, API_DIR / 'obsapi_list_packages')
 
     def test_list_links(self):
         def test_fn(inlog, outlog):
@@ -819,10 +826,10 @@ Available credentials:  password: True  SSH key: False$'''
             self.assertEqual(api.list_package_links('Kernel:SLE15-SP7', 'kernel-source'),
                     ['dtb-aarch64', 'kernel-64kb', 'kernel-default', 'kernel-docs', 'kernel-kvmsmall', 'kernel-obs-build', 'kernel-obs-qa', 'kernel-syms', 'kernel-zfcpdump'])
             self.assertTrue(st.data_consumed)
-        self.log_cycle(test_fn, 'tests/api/obsapi_list_links')
+        self.log_cycle(test_fn, API_DIR / 'obsapi_list_links')
 
     def test_binary_file(self):
-        with open('tests/api/binary_garbage', 'rb') as f:
+        with open(API_DIR / 'binary_garbage', 'rb') as f:
             data = f.read()
         def test_fn(inlog, outlog):
             st = ServerThread(inlog)
@@ -830,7 +837,7 @@ Available credentials:  password: True  SSH key: False$'''
             api = OBSAPI(st.url(), config=self.config, cookiejar=self.cookiejar, ca=st.servercert, logfile=outlog)
             self.assertEqual(api.file_exists('home:michals', 'vertest', 'binary_garbage').content, data)
             self.assertTrue(st.data_consumed)
-        self.log_cycle(test_fn, 'tests/api/obsapi_binary')
+        self.log_cycle(test_fn, API_DIR / 'obsapi_binary')
 
         def test_fn(inlog, outlog):
             st = ServerThread(inlog)
@@ -838,7 +845,7 @@ Available credentials:  password: True  SSH key: False$'''
             api = OBSAPI(st.url(), config=self.config, cookiejar=self.cookiejar, ca=st.servercert, logfile=outlog)
             api.upload_file('home:michals', 'vertest', 'binary_garbage', data)
             self.assertTrue(st.data_consumed)
-        self.log_cycle(test_fn, 'tests/api/obsapi_binary_put')
+        self.log_cycle(test_fn, API_DIR / 'obsapi_binary_put')
 
     def test_create_project(self):
         def test_fn(inlog, outlog):
@@ -849,7 +856,7 @@ Available credentials:  password: True  SSH key: False$'''
                                conf='Substitute: kernel-dummy\nSubstitute: rpmlint-Factory\nSubstitute: post-build-checks-malwarescan\nMacros:\n%is_kotd 1\n%klp_ipa_clones 1\n%is_kotd_qa (0||("%_repository" == "QA"))\n:Macros\nBuildFlags: excludebuild:kernel-source:kernel-obs-qa\nBuildFlags: excludebuild:kernel-obs-qa\nBuildFlags: nouseforbuild:kernel-source:kernel-obs-build\nBuildFlags: nouseforbuild:kernel-obs-build\n%if 0||("%_repository" == "QA")\nBuildFlags: !excludebuild:kernel-source:kernel-obs-qa\nBuildFlags: !excludebuild:kernel-obs-qa\nBuildFlags: onlybuild:kernel-source:kernel-obs-qa\nBuildFlags: onlybuild:kernel-obs-qa\nBuildFlags: onlybuild:kernel-obs-build.agg\nBuildFlags: onlybuild:nonexistent-package\nBuildFlags: !nouseforbuild:kernel-source:kernel-obs-build\nBuildFlags: !nouseforbuild:kernel-obs-build\n%endif\n',
                                meta='<project name="home:michals:kernel-test">\n  <title>Kernel builds for branch SL-16.0</title>\n  <description />\n  <build>\n    <enable />\n  </build>\n  <publish>\n    <enable />\n    <disable repository="QA" />\n  </publish>\n  <debuginfo>\n    <enable />\n  </debuginfo>\n  <repository block="local" name="standard" rebuild="local">\n    <path project="SUSE:SLFO:1.2" repository="standard" />\n    <arch>aarch64</arch>\n    <arch>ppc64le</arch>\n    <arch>s390x</arch>\n    <arch>x86_64</arch>\n  </repository>\n  <repository name="QA">\n    <path project="home:michals:kernel-test" repository="standard" />\n    <arch>aarch64</arch>\n    <arch>ppc64le</arch>\n    <arch>s390x</arch>\n    <arch>x86_64</arch>\n  </repository>\n</project>')
             self.assertTrue(st.data_consumed)
-        self.log_cycle(test_fn, 'tests/api/obsapi_create_project')
+        self.log_cycle(test_fn, API_DIR / 'obsapi_create_project')
 
 class FakeRequest:
     def __init__(self, content):
@@ -877,7 +884,7 @@ class FakeOBS:
 class TestUploader(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        with open('tests/api/test_repos.yaml', 'r') as fd:
+        with open(API_DIR / 'test_repos.yaml', 'r') as fd:
                     cls.testdata = yaml.safe_load(fd)
 
     def test_repo_archs(self):
@@ -887,9 +894,9 @@ class TestUploader(unittest.TestCase):
             ul.obs = FakeOBS(prjmeta)
             ul.project = project
             if 'SP6' in project:
-                ul.data = 'tests/kutil/rpm/krn'
+                ul.data = str(KUTIL_DIR / 'rpm/krn')
             else:
-                ul.data = 'tests/kutil/rpm/krnf'
+                ul.data = str(KUTIL_DIR / 'rpm/krnf')
             if project.startswith('Devel'):
                 ul.obs.url = 'https://api.suse.de'
             else:
@@ -901,7 +908,7 @@ class TestUploader(unittest.TestCase):
         project = 'Devel:Kernel:master'
         ul.obs = FakeOBS(self.testdata[project]['in'])
         ul.project = project
-        ul.data = 'tests/kutil/rpm/krnf'
+        ul.data = str(KUTIL_DIR / 'rpm/krnf')
         ul.obs.url = 'https://api.suse.de'
         reference = '''
 <project name="Devel:Kernel:master">
@@ -983,7 +990,7 @@ class TestUploader(unittest.TestCase):
         project = 'Devel:Kernel:master'
         ul.obs = FakeOBS(self.testdata[project]['in'])
         ul.project = project
-        ul.data = 'tests/kutil/rpm/krnf'
+        ul.data = str(KUTIL_DIR / 'rpm/krnf')
         ul.obs.url = 'https://api.suse.de'
         reference = '''
 <project name="Devel:Kernel:master">
@@ -1027,7 +1034,7 @@ class TestUploader(unittest.TestCase):
         ul.project = project
         ul.obs.users = ['jones_tony', 'kernelbugs', 'michals', 'osalvador', 'sthackarajan', 'tiwai']
         ul.obs.groups = ['kernel-maintainers']
-        ul.data = 'tests/kutil/rpm/krn'
+        ul.data = str(KUTIL_DIR / 'rpm/krn')
         ul.obs.url = 'https://api.suse.de'
         reference = '''
 <project name="Devel:Kernel:SLE15-SP6">
@@ -1141,7 +1148,7 @@ class TestUploader(unittest.TestCase):
         ul.obs = FakeOBS(self.testdata[project]['in'])
         ul.project = project
         ul.ignore_kabi_badness = True
-        ul.data = 'tests/kutil/rpm/krnf'
+        ul.data = str(KUTIL_DIR / 'rpm/krnf')
         ul.obs.url = 'https://api.suse.de'
         reference = '''Substitute: kernel-dummy
 Substitute: rpmlint-Factory
@@ -1175,7 +1182,7 @@ BuildFlags: !nouseforbuild:kernel-obs-build
         ul.obs = FakeOBS(self.testdata[project]['in'])
         ul.project = project
         ul.ignore_kabi_badness = True
-        ul.data = 'tests/kutil/rpm/krnf'
+        ul.data = str(KUTIL_DIR / 'rpm/krnf')
         ul.obs.url = 'https://api.suse.de'
         reference = '''Substitute: kernel-dummy
 Substitute: rpmlint-Factory
@@ -1197,7 +1204,7 @@ BuildFlags: onlybuild:dtb-armv6l
         ul.obs = FakeOBS(self.testdata[project]['in'])
         ul.project = project
         ul.ignore_kabi_badness = False
-        ul.data = 'tests/kutil/rpm/klp'
+        ul.data = str(KUTIL_DIR / 'rpm/klp')
         ul.obs.url = 'https://api.suse.de'
         reference = '''%ifarch %ix86 x86_64
 Constraint: hardware:processors 8

@@ -8,10 +8,14 @@ import tempfile
 import unittest
 import shutil
 
+from tests import support
+
+KUTIL_DIR = support.kutildir()
+
 @unittest.skipIf(sys.version_info < (3, 6), 'This code uses type annotations, python 3.6+ required to parse')
 class MiscTests(unittest.TestCase):
     def test_config_sh(self):
-        config = read_config_sh('tests/kutil/rpm/krnf')
+        config = read_config_sh(str(KUTIL_DIR / 'rpm/krnf'))
         self.assertEqual(config['variant'], '')
         self.assertEqual(config['multibuild'], 'Yes')
         self.assertEqual(config['MULTIBUILD'], 'Yes')
@@ -28,17 +32,17 @@ class MiscTests(unittest.TestCase):
         self.assertEqual(config['bugzilla_product'], 'openSUSE Tumbleweed')
 
     def test_pkg_name(self):
-        self.assertEqual(get_kernel_project_package('tests/kutil/rpm/krn'), ('SUSE:SLE-15-SP6:Update', 'kernel-source'))
-        self.assertEqual(get_kernel_project_package('tests/kutil/rpm/krna'), ('SUSE:SLE-15-SP6:GA', 'kernel-source-azure'))
-        self.assertEqual(get_kernel_project_package('tests/kutil/rpm/krnf'), ('openSUSE:Factory', 'kernel-source'))
-        self.assertEqual(get_kernel_project_package('tests/kutil/rpm/kgr'),
+        self.assertEqual(get_kernel_project_package(str(KUTIL_DIR / 'rpm/krn')), ('SUSE:SLE-15-SP6:Update', 'kernel-source'))
+        self.assertEqual(get_kernel_project_package(str(KUTIL_DIR / 'rpm/krna')), ('SUSE:SLE-15-SP6:GA', 'kernel-source-azure'))
+        self.assertEqual(get_kernel_project_package(str(KUTIL_DIR / 'rpm/krnf')), ('openSUSE:Factory', 'kernel-source'))
+        self.assertEqual(get_kernel_project_package(str(KUTIL_DIR / 'rpm/kgr')),
                          ('SUSE:Maintenance:9216', 'kernel-livepatch-SLE15_Update_7'))
-        self.assertEqual(get_kernel_project_package('tests/kutil/rpm/klp'),
+        self.assertEqual(get_kernel_project_package(str(KUTIL_DIR / 'rpm/klp')),
                          ('SUSE:SLE-15-SP7:Update:Products:SLERT', 'kernel-livepatch-SLE15-SP7-RT_Update_0'))
 
     def test_lsspec(self):
-        self.assertEqual(list_specs('tests/kutil/rpm/krna'), ['kernel-azure', 'kernel-source-azure', 'kernel-syms-azure'])
-        self.assertEqual(list_specs('tests/kutil/rpm/kgr'), ['kernel-livepatch-SLE15_Update_7'])
+        self.assertEqual(list_specs(str(KUTIL_DIR / 'rpm/krna')), ['kernel-azure', 'kernel-source-azure', 'kernel-syms-azure'])
+        self.assertEqual(list_specs(str(KUTIL_DIR / 'rpm/kgr')), ['kernel-livepatch-SLE15_Update_7'])
 
     def test_list_files(self):
         result = [ f for f in sorted( '''
@@ -50,18 +54,18 @@ a file
 another file
 .a hidden file
 '''.splitlines()) if len(f) > 0 ]
-        self.assertEqual(list_files('tests/kutil/dir'), result)
+        self.assertEqual(list_files(str(KUTIL_DIR / 'dir')), result)
 
     def test_pkg_repos(self):
-        self.assertEqual(get_kernel_projects('tests/kutil/rpm/krn'), {
+        self.assertEqual(get_kernel_projects(str(KUTIL_DIR / 'rpm/krn')), {
              'IBS': {'': 'SUSE:SLE-15-SP6:Update', 'ARM': 'openSUSE.org:openSUSE:Step:15-SP6'},
              'OBS': {'': 'SUSE:SLE-15-SP6:GA', 'ARM': 'openSUSE:Step:15-SP6'},
             })
-        self.assertEqual(get_kernel_projects('tests/kutil/rpm/krna'), {
+        self.assertEqual(get_kernel_projects(str(KUTIL_DIR / 'rpm/krna')), {
              'IBS': {'': 'SUSE:SLE-15-SP6:GA', 'ARM': 'openSUSE.org:openSUSE:Step:15-SP6'},
              'OBS': {'': 'SUSE:SLE-15-SP6:GA', 'ARM': 'openSUSE:Step:15-SP6'},
             })
-        self.assertEqual(get_kernel_projects('tests/kutil/rpm/krnf'), {
+        self.assertEqual(get_kernel_projects(str(KUTIL_DIR / 'rpm/krnf')), {
             'IBS': {'': 'openSUSE.org:openSUSE:Factory',
                     'ARM': 'openSUSE.org:openSUSE:Factory:ARM',
                     'LEGACYX86': 'openSUSE.org:openSUSE:Factory:LegacyX86',
@@ -76,27 +80,27 @@ another file
                     'S390': 'openSUSE:Factory:zSystems'},
 
             })
-        self.assertEqual(get_kernel_projects('tests/kutil/rpm/kgr'), {
+        self.assertEqual(get_kernel_projects(str(KUTIL_DIR / 'rpm/kgr')), {
             'IBS': {'': 'SUSE:Maintenance:9216'},
             'OBS': {},
             })
-        self.assertEqual(get_kernel_projects('tests/kutil/rpm/klp'), {
+        self.assertEqual(get_kernel_projects(str(KUTIL_DIR / 'rpm/klp')), {
             'IBS': {'': 'SUSE:SLE-15-SP7:Update:Products:SLERT'},
             'OBS': {},
             })
 
     def test_package_archs(self):
-        self.assertEqual(get_package_archs('tests/kutil/rpm/krn'),
+        self.assertEqual(get_package_archs(str(KUTIL_DIR / 'rpm/krn')),
                           ['aarch64', 'armv7hl', 'armv7l', 'ppc64le', 's390x', 'x86_64'])
-        self.assertEqual(get_package_archs('tests/kutil/rpm/krna'),
+        self.assertEqual(get_package_archs(str(KUTIL_DIR / 'rpm/krna')),
                           ['aarch64', 'x86_64'])
-        self.assertEqual(get_package_archs('tests/kutil/rpm/krnf'),
+        self.assertEqual(get_package_archs(str(KUTIL_DIR / 'rpm/krnf')),
                           ['aarch64', 'armv6hl', 'armv6l', 'armv7hl', 'armv7l', 'i386', 'i486', 'i586', 'i686', 'ppc64le', 'riscv64', 's390x', 'x86_64'])
-        self.assertEqual(get_package_archs('tests/kutil/rpm/krnf', ['kernel-zfcpdump']),
+        self.assertEqual(get_package_archs(str(KUTIL_DIR / 'rpm/krnf'), ['kernel-zfcpdump']),
                           ['s390x'])
-        self.assertEqual(get_package_archs('tests/kutil/rpm/kgr'),
+        self.assertEqual(get_package_archs(str(KUTIL_DIR / 'rpm/kgr')),
                           ['ppc64le', 'x86_64'])
-        self.assertEqual(get_package_archs('tests/kutil/rpm/klp'),
+        self.assertEqual(get_package_archs(str(KUTIL_DIR / 'rpm/klp')),
                           ['x86_64'])
 
     def test_srcversion(self):
