@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import unittest
 
-from . import support
+from tests import support
 
 
 class TestLinuxGit(unittest.TestCase):
