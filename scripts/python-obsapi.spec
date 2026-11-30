@@ -57,7 +57,7 @@ Requires(postun): update-alternatives
 %description
 
 %prep
-( cd %{_sourcedir}/python ; tar -cf - obsapi python/tests/{__init__,support}.py tests/*api* tests/kutil ;) | tar -xvf-
+( cd %{_sourcedir}/python ; tar -cf - obsapi tests/{__init__,support}.py tests/*api* tests/kutil ;) | tar -xvf-
 cat >> pyproject.toml <<END
 [build-system]
 requires = ['flit_core >=3.11,<5']
