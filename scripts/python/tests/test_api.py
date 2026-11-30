@@ -338,6 +338,8 @@ class TestMisc(unittest.TestCase):
                 ]
         for data, result in testdata:
             self.assertEqual(process_scmsync(data), result)
+            result.api
+            result.subdir
         for data in testexcept:
             self.assertRaises(RuntimeError, process_scmsync, data)
 
