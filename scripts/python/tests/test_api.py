@@ -27,7 +27,7 @@ import ssl
 import sys
 import os
 
-from . import support
+from tests import support
 
 API_DIR = support.testdir() / 'api'
 KUTIL_DIR = support.kutildir()
