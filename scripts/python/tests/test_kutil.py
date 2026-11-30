@@ -8,7 +8,7 @@ import tempfile
 import unittest
 import shutil
 
-from tests import support
+from . import support
 
 KUTIL_DIR = support.kutildir()
 
