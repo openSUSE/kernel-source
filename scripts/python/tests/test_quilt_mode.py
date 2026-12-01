@@ -10,7 +10,7 @@ import shutil
 import sys
 import os
 
-import tests.support  # before git_sort
+import tests.git_sort_support as tests_support  # before git_sort
 from kutil import pygit2_wrapper as pygit2
 from git_sort import series_conf
 from git_sort import git_sort
@@ -153,7 +153,7 @@ Signed-off-by: Ingo Molnar <mingo@kernel.org>
                 (self.commits[1], "v4.10-rc5",),
             ):
                 f.write("\tpatches.suse/%s\n" % (
-                    tests.support.format_patch(self.repo.get(commit),
+                    tests_support.format_patch(self.repo.get(commit),
                                                directory=patch_dir,
                                                mainline=tag).relative_to(patch_dir),))
             f.write(
@@ -399,7 +399,7 @@ Signed-off-by: Ingo Molnar <mingo@kernel.org>
             entries = series_conf.filter_series(f.readlines())
         self.assertEqual(entries,
                          ["patches.suse/%s.patch" %
-                          (tests.support.format_sanitized_subject(
+                          (tests_support.format_sanitized_subject(
                               self.repo.get(commit).message),)
                           for commit in self.commits[:4]])
         retval = subprocess.check_output(("git", "status", "--porcelain",
@@ -510,7 +510,7 @@ Signed-off-by: Maintainer One <maintainer@example.com>
 	########################################################
 """)
             f.write("\tpatches.suse/%s\n" % (
-                tests.support.format_patch(self.repo.get(self.commits[0]),
+                tests_support.format_patch(self.repo.get(self.commits[0]),
                                            mainline="v4.9",
                                            directory=patch_dir,
                                            references="bsc#123").relative_to(patch_dir),))
