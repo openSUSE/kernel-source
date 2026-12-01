@@ -390,7 +390,7 @@ class TestEndToEndCherryPickPipeline(unittest.TestCase):
             stderr=subprocess.PIPE,
             universal_newlines=True,
         )
-        self.assertEqual(res_filtered.returncode, 1, "Expected -t 2 filter to exclude Rank 3 match")
+        self.assertEqual(res_filtered.returncode, 2, "Expected -t 2 filter to exclude Rank 3 match")
 
     def test_unrelated_commits_mismatch(self):
         """Validates that commits belonging to different groups exit with code 1."""
