@@ -10,7 +10,7 @@ import shutil
 import sys
 import os
 
-import tests.support  # before git_sort
+import tests.git_sort_support as tests_support  # before git_sort
 from kutil import pygit2_wrapper as pygit2
 from git_sort import git_sort
 from git_sort import lib
@@ -116,12 +116,12 @@ class TestSeriesSort(unittest.TestCase):
         self.ks_dir = tempfile.mkdtemp(prefix="gs_ks")
         patch_dir = Path(self.ks_dir, "patches.suse")
         patch_dir.mkdir()
-        tests.support.format_patch(self.repo.get(m0), directory=patch_dir, mainline="v3.45-rc6")
-        tests.support.format_patch(self.repo.get(n0), directory=patch_dir, mainline="v3.45-rc6")
-        tests.support.format_patch(self.repo.get(n1), directory=patch_dir, repo=net_repo)
-        tests.support.format_patch(self.repo.get(n2), directory=patch_dir, repo=net_repo)
-        tests.support.format_patch(self.repo.get(oot0), directory=patch_dir)
-        tests.support.format_patch(self.repo.get(oot1), directory=patch_dir, mainline="Submitted http://lore.kernel.org/somelist/somemessage")
+        tests_support.format_patch(self.repo.get(m0), directory=patch_dir, mainline="v3.45-rc6")
+        tests_support.format_patch(self.repo.get(n0), directory=patch_dir, mainline="v3.45-rc6")
+        tests_support.format_patch(self.repo.get(n1), directory=patch_dir, repo=net_repo)
+        tests_support.format_patch(self.repo.get(n2), directory=patch_dir, repo=net_repo)
+        tests_support.format_patch(self.repo.get(oot0), directory=patch_dir)
+        tests_support.format_patch(self.repo.get(oot1), directory=patch_dir, mainline="Submitted http://lore.kernel.org/somelist/somemessage")
 
 
     def tearDown(self):
@@ -165,7 +165,7 @@ class TestSeriesSort(unittest.TestCase):
     def test_sort_small(self):
         (tmp, series,) = tempfile.mkstemp(dir=self.ks_dir)
         with open(series, mode="w") as f:
-            f.write(tests.support.format_series((
+            f.write(tests_support.format_series((
                 (None, (
                     "patches.suse/mainline-0.patch",
                     "patches.suse/net-0.patch",
@@ -516,12 +516,12 @@ class TestFromPatch(unittest.TestCase):
                     because it appears to have moved downstream and tag is good
         """
 
-        name = tests.support.format_patch(
+        name = tests_support.format_patch(
             self.repo.get(self.commits["net-next 0"]), mainline="v0",
             directory=self.patch_dir)
 
         (self.ks_dir / 'series.conf').write_text(
-            tests.support.format_series((
+            tests_support.format_series((
                 (None, (
                     name,
                 )),
@@ -542,12 +542,12 @@ class TestFromPatch(unittest.TestCase):
                     because it appears to have moved downstream and the two
                     differ
         """
-        name = tests.support.format_patch(
+        name = tests_support.format_patch(
             self.repo.get(self.commits["net-next 0"]), repo=self.net_next_repo,
             directory=self.patch_dir)
 
         (self.ks_dir / 'series.conf').write_text(
-            tests.support.format_series((
+            tests_support.format_series((
                 (None, (
                     name,
                 )),
@@ -562,12 +562,12 @@ class TestFromPatch(unittest.TestCase):
         patch sorted in net-next
             stays there
         """
-        name = tests.support.format_patch(
+        name = tests_support.format_patch(
             self.repo.get(self.commits["net-next 0"]), repo=self.net_next_repo,
             directory=self.patch_dir)
 
         (self.ks_dir / 'series.conf').write_text(
-            tests.support.format_series((
+            tests_support.format_series((
                 ("davem/net-next", (
                     name,
                 )),
@@ -582,11 +582,11 @@ class TestFromPatch(unittest.TestCase):
             stays there
             update tag
         """
-        name = tests.support.format_patch(
+        name = tests_support.format_patch(
             self.repo.get(self.commits["net-next 0"]), repo=self.net_repo,
             directory=self.patch_dir)
 
-        series1 = tests.support.format_series((
+        series1 = tests_support.format_series((
             ("davem/net-next", (
                 name,
             )),
@@ -598,18 +598,18 @@ class TestFromPatch(unittest.TestCase):
 
 
     def prepare_found_indexed_upstream_good(self):
-        name = tests.support.format_patch(
+        name = tests_support.format_patch(
             self.repo.get(self.commits["rdma for-next 0"]), repo=self.rdma_repo,
             directory=self.patch_dir)
 
         (self.ks_dir / 'series.conf').write_text(
-            tests.support.format_series((
+            tests_support.format_series((
                 ("rdma/rdma for-next", (
                     name,
                 )),
             )))
 
-        series2 = tests.support.format_series((
+        series2 = tests_support.format_series((
             (None, (
                 name,
             )),
@@ -645,18 +645,18 @@ class TestFromPatch(unittest.TestCase):
     def prepare_found_indexed_upstream_bad2(self):
         alt_repo = self.rdma_repo.replace("git://", "https://")
 
-        name = tests.support.format_patch(
+        name = tests_support.format_patch(
             self.repo.get(self.commits["dledford/rdma k.o/for-next 0"]),
             repo=alt_repo, directory=self.patch_dir)
 
         (self.ks_dir / 'series.conf').write_text(
-            tests.support.format_series((
+            tests_support.format_series((
                 ("dledford/rdma k.o/for-next", (
                     name,
                 )),
             )))
 
-        series2 = tests.support.format_series((
+        series2 = tests_support.format_series((
             ("rdma/rdma for-rc", (
                 name,
             )),
@@ -701,12 +701,12 @@ class TestFromPatch(unittest.TestCase):
         patch sorted in net (not fetched), commit found in net-next
             stays there
         """
-        name = tests.support.format_patch(
+        name = tests_support.format_patch(
             self.repo.get(self.commits["net-next 0"]), repo=self.net_repo,
             directory=self.patch_dir)
 
         (self.ks_dir / 'series.conf').write_text(
-            tests.support.format_series((
+            tests_support.format_series((
                 ("davem/net", (
                     name,
                 )),
@@ -724,12 +724,12 @@ class TestFromPatch(unittest.TestCase):
                     because they differ and there is no (usual) scenario where
                     commits move downstream
         """
-        name = tests.support.format_patch(
+        name = tests_support.format_patch(
             self.repo.get(self.commits["net-next 0"]), repo=self.rdma_repo,
             directory=self.patch_dir)
 
         (self.ks_dir / 'series.conf').write_text(
-            tests.support.format_series((
+            tests_support.format_series((
                 ("davem/net", (
                     name,
                 )),
@@ -744,18 +744,18 @@ class TestFromPatch(unittest.TestCase):
 
 
     def prepare_found_notindexed_upstream_good(self):
-        name = tests.support.format_patch(
+        name = tests_support.format_patch(
             self.repo.get(self.commits["net 0"]), repo=self.net_repo,
             directory=self.patch_dir)
 
         (self.ks_dir / 'series.conf').write_text(
-            tests.support.format_series((
+            tests_support.format_series((
                 ("davem/net", (
                     name,
                 )),
             )))
 
-        series2 = tests.support.format_series((
+        series2 = tests_support.format_series((
             (None, (
                 name,
             )),
@@ -805,18 +805,18 @@ class TestFromPatch(unittest.TestCase):
     def prepare_found_notindexed_upstream_bad2(self):
         alt_repo = self.nf_repo.replace("git://", "https://")
 
-        name = tests.support.format_patch(
+        name = tests_support.format_patch(
             self.repo.get(self.commits["nf 0"]), repo=alt_repo,
             directory=self.patch_dir)
 
         (self.ks_dir / 'series.conf').write_text(
-            tests.support.format_series((
+            tests_support.format_series((
                 ("netfilter/nf-next", (
                     name,
                 )),
             )))
 
-        series2 = tests.support.format_series((
+        series2 = tests_support.format_series((
             ("netfilter/nf", (
                 name,
             )),
@@ -865,11 +865,11 @@ class TestFromPatch(unittest.TestCase):
                 section and Git-repo are wrong
         """
         commit = self.repo.get(self.commits["other 0"])
-        name = tests.support.format_patch(commit, repo=self.net_next_repo,
+        name = tests_support.format_patch(commit, repo=self.net_next_repo,
                                           directory=self.patch_dir)
 
         (self.ks_dir / 'series.conf').write_text(
-            tests.support.format_series((
+            tests_support.format_series((
                 ("davem/net-next", (
                     name,
                 )),
@@ -885,12 +885,12 @@ class TestFromPatch(unittest.TestCase):
             error, possible causes:
                 section or Git-repo are wrong
         """
-        name = tests.support.format_patch(
+        name = tests_support.format_patch(
             self.repo.get(self.commits["other 0"]), repo=self.rdma_repo,
             directory=self.patch_dir)
 
         (self.ks_dir / 'series.conf').write_text(
-            tests.support.format_series((
+            tests_support.format_series((
                 ("davem/net-next", (
                     name,
                 )),
@@ -905,12 +905,12 @@ class TestFromPatch(unittest.TestCase):
         patch sorted in net
             stays there
         """
-        name = tests.support.format_patch(
+        name = tests_support.format_patch(
             self.repo.get(self.commits["net 1"]), repo=self.net_repo,
             directory=self.patch_dir)
 
         (self.ks_dir / 'series.conf').write_text(
-            tests.support.format_series((
+            tests_support.format_series((
                 ("davem/net", (
                     name,
                 )),
@@ -929,12 +929,12 @@ class TestFromPatch(unittest.TestCase):
                 Git-repo is not indexed because it's missing in git_sort.py's
                 remote list
         """
-        name = tests.support.format_patch(
+        name = tests_support.format_patch(
             self.repo.get(self.commits["net 1"]), repo=self.rdma_repo,
             directory=self.patch_dir)
 
         (self.ks_dir / 'series.conf').write_text(
-            tests.support.format_series((
+            tests_support.format_series((
                 ("davem/net", (
                     name,
                 )),
