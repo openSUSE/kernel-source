@@ -9,7 +9,7 @@ import shutil
 import sys
 import os
 
-import tests.support  # before git_sort
+import tests.git_sort_support as tests_support  # before git_sort
 from kutil import pygit2_wrapper as pygit2
 from git_sort import git_sort
 from git_sort import lib
@@ -55,11 +55,11 @@ class TestSeriesInsert(unittest.TestCase):
         patch_dir = self.ks_dir / 'patches.suse'
         patch_dir.mkdir()
         for commit in commits:
-            tests.support.format_patch(self.repo.get(commit),
+            tests_support.format_patch(self.repo.get(commit),
                                        directory=patch_dir,
                                        mainline="v3.45-rc6")
         series = self.ks_dir / 'series.conf'
-        content = tests.support.format_series((
+        content = tests_support.format_series((
             (None,
              ("patches.suse/mainline-%d.patch" % (i,) for i in (0, 2,))),
         ))
@@ -78,7 +78,7 @@ class TestSeriesInsert(unittest.TestCase):
         subprocess.check_call([lib.si_path, 'patches.suse/mainline-1.patch'], cwd=self.ks_dir)
         content = series.read_text()
         self.assertEqual(content,
-            tests.support.format_series((
+            tests_support.format_series((
                 (None,
                  ("patches.suse/mainline-%d.patch" % (i,) for i in range(3))),
             )))

@@ -21,7 +21,7 @@ if not hasattr(ET, 'indent'):  # should be available since python 3.9
 
 if sys.version_info < (3, 11):
     def PkgRepo(api, org, repo, branch=None, commit=None, subdir=None):
-        return types.SimpleNamespace(api=api, org=org, repo=repo, branch=branch, commit=commit)
+        return types.SimpleNamespace(api=api, org=org, repo=repo, branch=branch, commit=commit, subdir=subdir)
 else:
     from dataclasses import dataclass
     @dataclass
