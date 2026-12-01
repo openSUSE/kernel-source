@@ -34,7 +34,7 @@ BuildArch:      noarch
 %description
 
 %prep
-( cd %{_sourcedir} ; tar -cf - python/kutil guards compute-PATCHVERSION python/tests/*kutil* ;) | tar -xvf-
+( cd %{_sourcedir} ; tar -cf - python/kutil guards compute-PATCHVERSION python/tests/{__init__,support}.py python/tests/*kutil* ;) | tar -xvf-
 ./compute-PATCHVERSION --help
 cd python
 cat >> pyproject.toml <<END
