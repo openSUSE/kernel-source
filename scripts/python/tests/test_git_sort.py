@@ -11,7 +11,7 @@ import shutil
 import sys
 import os
 
-import tests.support  # before git_sort
+import tests.git_sort_support as tests_support # before git_sort
 from kutil import pygit2_wrapper as pygit2
 from git_sort import git_sort
 from git_sort import lib
