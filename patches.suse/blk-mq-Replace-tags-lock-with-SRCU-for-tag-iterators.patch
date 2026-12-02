@@ -1,0 +1,165 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ming Lei <ming.lei@redhat.com>
+Date: Sat, 30 Aug 2025 10:18:23 +0800
+Subject: blk-mq: Replace tags->lock with SRCU for tag iterators
+Patch-mainline: v6.18-rc1
+Git-commit: 995412e23bb2560a73db444e4c60bf5826b33aaa
+References: bsc#1289565
+
+Replace the spinlock in blk_mq_find_and_get_req() with an SRCU read lock
+around the tag iterators.
+
+This is done by:
+
+- Holding the SRCU read lock in blk_mq_queue_tag_busy_iter(),
+blk_mq_tagset_busy_iter(), and blk_mq_hctx_has_requests().
+
+- Removing the now-redundant tags->lock from blk_mq_find_and_get_req().
+
+This change fixes lockup issue in scsi_host_busy() in case of shost->host_blocked.
+
+Also avoids big tags->lock when reading disk sysfs attribute `inflight`.
+
+Reviewed-by: Hannes Reinecke <hare@suse.de>
+Signed-off-by: Ming Lei <ming.lei@redhat.com>
+Reviewed-by: Yu Kuai <yukuai3@huawei.com>
+Reviewed-by: Martin K. Petersen <martin.petersen@oracle.com>
+Signed-off-by: Jens Axboe <axboe@kernel.dk>
+
+[ bdas: SLE15-SP5 has kABI constraints on struct blk_mq_tag_set, so instead
+  of embedding a per tag set srcu_struct "tags_srcu", use the single global
+  blk_mq_tags_srcu introduced upstream by e1c51edd6a57 ("blk-mq: share one
+  tags_srcu instance across all tag sets"). ]
+Signed-off-by: Brahmajit Das <bdas@suse.de>
+---
+ block/blk-mq-tag.c | 12 ++++++++----
+ block/blk-mq.c     | 24 ++++--------------------
+ 2 files changed, 12 insertions(+), 24 deletions(-)
+
+diff --git a/block/blk-mq-tag.c b/block/blk-mq-tag.c
+index 3e07abe00a63..f7c967e57562 100644
+--- a/block/blk-mq-tag.c
++++ b/block/blk-mq-tag.c
+@@ -258,13 +258,10 @@ static struct request *blk_mq_find_and_get_req(struct blk_mq_tags *tags,
+ 		unsigned int bitnr)
+ {
+ 	struct request *rq;
+-	unsigned long flags;
+ 
+-	spin_lock_irqsave(&tags->lock, flags);
+ 	rq = tags->rqs[bitnr];
+ 	if (!rq || rq->tag != bitnr || !req_ref_inc_not_zero(rq))
+ 		rq = NULL;
+-	spin_unlock_irqrestore(&tags->lock, flags);
+ 	return rq;
+ }
+ 
+@@ -444,7 +441,9 @@ void blk_mq_tagset_busy_iter(struct blk_mq_tag_set *tagset,
+ 		busy_tag_iter_fn *fn, void *priv)
+ {
+ 	unsigned int flags = tagset->flags;
+-	int i, nr_tags;
++	int i, nr_tags, srcu_idx;
++
++	srcu_idx = srcu_read_lock(&blk_mq_tags_srcu);
+ 
+ 	nr_tags = blk_mq_is_shared_tags(flags) ? 1 : tagset->nr_hw_queues;
+ 
+@@ -453,6 +452,7 @@ void blk_mq_tagset_busy_iter(struct blk_mq_tag_set *tagset,
+ 			__blk_mq_all_tag_iter(tagset->tags[i], fn, priv,
+ 					      BT_TAG_ITER_STARTED);
+ 	}
++	srcu_read_unlock(&blk_mq_tags_srcu, srcu_idx);
+ }
+ EXPORT_SYMBOL(blk_mq_tagset_busy_iter);
+ 
+@@ -504,6 +504,8 @@ EXPORT_SYMBOL(blk_mq_tagset_wait_completed_request);
+ void blk_mq_queue_tag_busy_iter(struct request_queue *q, busy_tag_iter_fn *fn,
+ 		void *priv)
+ {
++	int srcu_idx;
++
+ 	/*
+ 	 * __blk_mq_update_nr_hw_queues() updates nr_hw_queues and hctx_table
+ 	 * while the queue is frozen. So we can use q_usage_counter to avoid
+@@ -512,6 +514,7 @@ void blk_mq_queue_tag_busy_iter(struct request_queue *q, busy_tag_iter_fn *fn,
+ 	if (!percpu_ref_tryget(&q->q_usage_counter))
+ 		return;
+ 
++	srcu_idx = srcu_read_lock(&blk_mq_tags_srcu);
+ 	if (blk_mq_is_shared_tags(q->tag_set->flags)) {
+ 		struct blk_mq_tags *tags = q->tag_set->shared_tags;
+ 		struct sbitmap_queue *bresv = &tags->breserved_tags;
+@@ -541,6 +544,7 @@ void blk_mq_queue_tag_busy_iter(struct request_queue *q, busy_tag_iter_fn *fn,
+ 			bt_for_each(hctx, q, btags, fn, priv, false);
+ 		}
+ 	}
++	srcu_read_unlock(&blk_mq_tags_srcu, srcu_idx);
+ 	blk_queue_exit(q);
+ }
+ 
+diff --git a/block/blk-mq.c b/block/blk-mq.c
+index 1f7194ca32fb..8ad913dae055 100644
+--- a/block/blk-mq.c
++++ b/block/blk-mq.c
+@@ -3064,7 +3064,6 @@ static void blk_mq_clear_rq_mapping(struct blk_mq_tags *drv_tags,
+ 				    struct blk_mq_tags *tags)
+ {
+ 	struct page *page;
+-	unsigned long flags;
+ 
+ 	/*
+ 	 * There is no need to clear mapping if driver tags is not initialized
+@@ -3088,15 +3087,6 @@ static void blk_mq_clear_rq_mapping(struct blk_mq_tags *drv_tags,
+ 			}
+ 		}
+ 	}
+-
+-	/*
+-	 * Wait until all pending iteration is done.
+-	 *
+-	 * Request reference is cleared and it is guaranteed to be observed
+-	 * after the ->lock is released.
+-	 */
+-	spin_lock_irqsave(&drv_tags->lock, flags);
+-	spin_unlock_irqrestore(&drv_tags->lock, flags);
+ }
+ 
+ void blk_mq_free_rqs(struct blk_mq_tag_set *set, struct blk_mq_tags *tags,
+@@ -3319,8 +3309,12 @@ static bool blk_mq_hctx_has_requests(struct blk_mq_hw_ctx *hctx)
+ 	struct rq_iter_data data = {
+ 		.hctx	= hctx,
+ 	};
++	int srcu_idx;
+ 
++	srcu_idx = srcu_read_lock(&blk_mq_tags_srcu);
+ 	blk_mq_all_tag_iter(tags, blk_mq_has_request, &data);
++	srcu_read_unlock(&blk_mq_tags_srcu, srcu_idx);
++
+ 	return data.has_rq;
+ }
+ 
+@@ -3463,7 +3457,6 @@ static void blk_mq_clear_flush_rq_mapping(struct blk_mq_tags *tags,
+ 		unsigned int queue_depth, struct request *flush_rq)
+ {
+ 	int i;
+-	unsigned long flags;
+ 
+ 	/* The hw queue may not be mapped yet */
+ 	if (!tags)
+@@ -3473,15 +3466,6 @@ static void blk_mq_clear_flush_rq_mapping(struct blk_mq_tags *tags,
+ 
+ 	for (i = 0; i < queue_depth; i++)
+ 		cmpxchg(&tags->rqs[i], flush_rq, NULL);
+-
+-	/*
+-	 * Wait until all pending iteration is done.
+-	 *
+-	 * Request reference is cleared and it is guaranteed to be observed
+-	 * after the ->lock is released.
+-	 */
+-	spin_lock_irqsave(&tags->lock, flags);
+-	spin_unlock_irqrestore(&tags->lock, flags);
+ }
+ 
+ static void blk_free_flush_queue_callback(struct rcu_head *head)
