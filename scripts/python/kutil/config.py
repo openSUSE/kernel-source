@@ -52,11 +52,13 @@ else:
         from typing_extensions import TypeIs
     except:
         None
-try:
-    from _typeshed import SupportsKeysAndGetItem
-    DSI = Union[SupportsKeysAndGetItem[str, str], Iterable[Tuple[str, str]]]
-except:
-    DSI = Union[Mapping[str, str], Iterable[Tuple[str, str]]]  # type: ignore[misc]
+if sys.version_info >= (3, 15):
+    from typing import TypeForm
+else:
+    try:
+        from typing_extensions import TypeForm
+    except:
+        None
 from os import PathLike
 import configparser
 import subprocess
@@ -70,6 +72,11 @@ T = TypeVar('T')
 BytesStr = TypeVar('BytesStr', str, bytes)
 PathSpec = Union['PathLike[BytesStr]', BytesStr]
 AnyPathSpec = Union[bytes, str, 'PathLike[bytes]', 'PathLike[str]']
+try:
+    from _typeshed import SupportsKeysAndGetItem
+    DSI = Union[SupportsKeysAndGetItem[BytesStr, BytesStr], Iterable[Tuple[BytesStr, BytesStr]]]
+except:
+    DSI = Union[Mapping[BytesStr, BytesStr], Iterable[Tuple[BytesStr, BytesStr]]]  # type: ignore[misc]
 
 def path_is_bytes(p: AnyPathSpec) -> 'TypeIs[Union[PathLike[bytes], bytes]]':
     return isinstance(p, bytes) or (isinstance(p, PathLike) and isinstance(os.fspath(p), bytes))
@@ -158,44 +165,81 @@ class SrcVersion:
             if index in self._partlist:
                 yield index, item
 
-class CaseInsensitiveDict(Dict[str, str]):
-    def __init__(self, *args: DSI, **kwargs: str):
+class IteratorBytesAsStr(Iterator[str]):
+    def __init__(self, it: Iterator[bytes]):
+        self.it = it
+
+    def __iter__(self) -> Iterator[str]:
+        return self
+
+    def __next__(self) -> str:
+        return self.it.__next__().decode()
+
+class IterableBytesAsStr(Iterable[str]):
+    def __init__(self, it: Iterable[bytes]):
+        self.it = it
+
+    def __iter__(self) -> Iterator[str]:
+        return IteratorBytesAsStr(self.it.__iter__())
+
+
+# The inheritance from dict does not work all that well
+class CaseInsensitiveDict(Dict[Union[bytes, str], bytes]):
+    def ein(self, thing: Union[bytes, str]) -> bytes:
+        return thing.encode() if isinstance(thing, str) else thing
+
+    def din(self, thing: Union[bytes, str]) -> str:
+        return thing.decode(errors='replace') if isinstance(thing, bytes) else thing
+
+    def __init__(self, *args: DSI[BytesStr], **kwargs: BytesStr):
         self.update(*args, **kwargs)
 
-    def __getitem__(self, key: str) -> str:
-        return super().__getitem__(key.casefold())
+    def __getitem__(self, key: BytesStr) -> BytesStr:  # type: ignore[override]
+        res = super().__getitem__(self.ein(key).lower())
+        return res.decode() if isinstance(key, str) else res
 
-    def __setitem__(self, key: str, value: str) -> None:
-        return super().__setitem__(key.casefold(), value)
+    def __setitem__(self, key: BytesStr, value: BytesStr) -> None:  # type: ignore[override]
+        return super().__setitem__(self.ein(key).lower(), self.ein(value))
 
     def __contains__(self, key: Any) -> bool:
-        return isinstance(key, str) and super().__contains__(key.casefold())
+        return (isinstance(key, str) or isinstance(key, bytes)) and super().__contains__(self.ein(key).lower())
+
+    def _in_self(self, key: Any) -> bool:
+        return key in self
 
     # https://github.com/python/mypy/issues/3737
-    def get(self, key: str, default: T = None) -> Union[str, T]:  # type: ignore[assignment]
-        return super().get(key.casefold(), default)
+    def get(self, key: BytesStr, default: T = None) -> Union[BytesStr, T]:  # type: ignore[assignment,override]
+        if self.__contains__(key):
+            return self[key]
+        else:
+            return default
 
-    def update(self, *args: DSI, **kwargs: str) -> None:
-        for k, v in dict(*args, **kwargs).items():
+    def update(self, *args: DSI[BytesStr], **kwargs: BytesStr) -> None:  # type: ignore[override]
+        for k, v in cast(Dict[BytesStr, BytesStr], dict(*args, **kwargs)).items():
             self[k] = v
 
-    def getboolean(self, key: str) -> bool:
-        if not key.casefold() in self:
+    # https://github.com/python/mypy/issues/3737
+    def keys(self, t: 'TypeForm[BytesStr]' = bytes) -> Iterable[BytesStr]:  # type: ignore[assignment,override]
+        return cast(Iterable[BytesStr], super().keys() if t is bytes else
+                    IterableBytesAsStr(cast(Iterable[bytes], super().keys())))
+
+    def getboolean(self, key: BytesStr) -> bool:
+        k = self.ein(key)
+        value = self.get(k)
+        if value is None:
             return False
-        value = self.get(key)
         if value.isdigit():
             if int(value) == 0:
                 return False
             return True
-        if value.casefold() in ['y', 'yes', 't', 'true']:
+        if value.lower() in [b'y', b'yes', b't', b'true']:
             return True
-        if value.casefold() in ['n', 'no', 'f', 'false']:
+        if value.lower() in [b'n', b'no', b'f', b'false']:
             return False
-        raise ValueError('Do not know how to interpret "%s" as boolean' % (value,))
+        raise ValueError('Do not know how to interpret "%r" as boolean' % (value,))
 
-    def getversion(self, key: str) -> SrcVersion:
-        return SrcVersion(self.get(key))
-
+    def getversion(self, key: Union[bytes, str]) -> SrcVersion:
+        return SrcVersion(self.get(self.din(key)))
 
 def read_config_sh(package_tar_up_dir: PathSpec[BytesStr]) -> CaseInsensitiveDict:
     """Parse config.sh file and return a dict with key value pairs"""
@@ -246,7 +290,7 @@ def get_kernel_projects(package_tar_up_dir: PathSpec[BytesStr]) -> Mapping[str, 
     rpm_config = read_config_sh(package_tar_up_dir)
     ibs_projects: Dict[str, str] = {}
     obs_projects: Dict[str, str] = {}
-    for var in sorted(list(rpm_config.keys())):
+    for var in sorted(rpm_config.keys(str)):
         suffix = var[len('ibs_project_'):].upper()
         if var.startswith('ibs_project'):
             ibs_projects[suffix] = rpm_config[var]

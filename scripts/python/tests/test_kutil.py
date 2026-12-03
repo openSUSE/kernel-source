@@ -18,19 +18,58 @@ class MiscTests(unittest.TestCase):
     def test_config_sh(self) -> None:
         config = read_config_sh(KUTIL_DIR / 'rpm/krnf')
         self.assertEqual(config['variant'], '')
+        self.assertEqual(config[b'variant'], b'')
         self.assertEqual(config['multibuild'], 'Yes')
         self.assertEqual(config['MULTIBUILD'], 'Yes')
+        self.assertEqual(config[b'MULTIBUILD'], b'Yes')
         self.assertEqual(config['mUlTiBuIlD'], 'Yes')
         self.assertTrue('multibuild' in config)
+        self.assertTrue(b'multibuild' in config)
         self.assertTrue('MULTIBUILD' in config)
+        self.assertTrue(b'MULTIBUILD' in config)
         self.assertTrue('mUlTiBuIlD' in config)
+        self.assertTrue(b'mUlTiBuIlD' in config)
+        self.assertTrue(config._in_self(b'multibuild'))
+        self.assertTrue(config._in_self(b'MULTIBUILD'))
+        self.assertTrue(config._in_self('MULTIBUILD'))
+        self.assertTrue(config._in_self('multibuild'))
         self.assertEqual(config.get('multibuild'), 'Yes')
         self.assertEqual(config.get('MULTIBUILD'), 'Yes')
         self.assertEqual(config.get('mUlTiBuIlD'), 'Yes')
+        self.assertEqual(config.get(b'multibuild'), b'Yes')
+        self.assertEqual(config.get(b'MULTIBUILD'), b'Yes')
+        self.assertEqual(config.get(b'mUlTiBuIlD'), b'Yes')
         self.assertEqual(config.getboolean('multibuild'), True)
+        self.assertEqual(config.getboolean(b'multibuild'), True)
+        self.assertEqual(config.getboolean(b'mUlTiBuIlD'), True)
         self.assertEqual(config.getboolean('build_pdf'), False)
         self.assertEqual(config.getboolean('foobar'), False)
+        self.assertFalse('foobar' in config)
         self.assertEqual(config['bugzilla_product'], 'openSUSE Tumbleweed')
+        self.assertEqual(config['BUGZILLA_PRODUCT'], 'openSUSE Tumbleweed')
+        self.assertEqual(config[b'bugzilla_product'], b'openSUSE Tumbleweed')
+        self.assertEqual(config[b'BUGZILLA_PRODUCT'], b'openSUSE Tumbleweed')
+        var_list = [b'srcversion',
+                    b'variant',
+                    b'compress_modules',
+                    b'compress_vmlinux',
+                    b'build_dtbs',
+                    b'multibuild',
+                    b'livepatch',
+                    b'obs_project',
+                    b'obs_project_arm',
+                    b'obs_project_legacyx86',
+                    b'obs_project_ppc',
+                    b'obs_project_riscv',
+                    b'obs_project_s390',
+                    b'bugzilla_server',
+                    b'bugzilla_product',
+                    b'build_html',
+                    b'build_pdf',
+                    b'generate_compile_commands',
+                    ]
+        self.assertEqual(list(config.keys()), var_list)
+        self.assertEqual(list(config.keys(str)), [v.decode() for v in var_list])
         self.assertEqual(config, read_config_sh(str(KUTIL_DIR / 'rpm/krnf').encode()))
 
     def test_pkg_name(self) -> None:
