@@ -112,7 +112,7 @@ class SrcVersion:
             (?:                         # Start of non-capturing group
                 \.(?P<sublevel>\d+)     # Optional: sublevel number
             )?                          # End of group
-            (?P<extraversion>.*)        # Optional: extra version
+            (?P<extraversion>-.*)?      # Optional: extra version
             $                           # End of line
         ''', re.VERBOSE)
 

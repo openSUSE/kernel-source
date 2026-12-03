@@ -106,18 +106,14 @@ another file
     def test_srcversion(self):
         with self.assertRaises(ValueError):
             SrcVersion('foobar')
+        with self.assertRaises(ValueError):
+            SrcVersion('1.2.3el4')
         testdata = [
         ('1.2.3-rc4', None, {
             'version': '1',
             'patchlevel': '2',
             'sublevel': '3',
             'extraversion': '-rc4',
-            }),
-        ('1.2.4el4', None, {
-            'version': '1',
-            'patchlevel': '2',
-            'sublevel': '4',
-            'extraversion': 'el4',
             }),
         ('1.2-foobar', '1.2.0-foobar', {
             'version': '1',
