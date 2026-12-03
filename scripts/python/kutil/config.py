@@ -50,6 +50,7 @@ try:
     DSI = Union[SupportsKeysAndGetItem[str, str], Iterable[Tuple[str, str]]]
 except:
     DSI = Union[Mapping[str, str], Iterable[Tuple[str, str]]]  # type: ignore[misc]
+from os import PathLike
 import configparser
 import subprocess
 import shlex
@@ -59,7 +60,6 @@ import os
 # some commonly used functions
 
 T = TypeVar('T')
-BytesStr = Union[bytes, str]
 
 def uniq(lst: Sequence[T]) -> Sequence[T]:
     # fairly slow but does not require any special property of elements nor ordered dictionaries
@@ -176,7 +176,7 @@ class CaseInsensitiveDict(Dict[str, str]):
         return SrcVersion(self.get(key))
 
 
-def read_config_sh(package_tar_up_dir: str) -> CaseInsensitiveDict:
+def read_config_sh(package_tar_up_dir: 'Union[str, PathLike[str]]') -> CaseInsensitiveDict:
     """Parse config.sh file and return a dict with key value pairs"""
     config_sh = os.path.join(package_tar_up_dir, 'config.sh')
     with open(config_sh, 'rb') as f:
@@ -184,7 +184,7 @@ def read_config_sh(package_tar_up_dir: str) -> CaseInsensitiveDict:
     return read_config_sh_data(data, config_sh)
 
 
-def read_config_sh_data(data: BytesStr, filename: Optional[str] = None) -> CaseInsensitiveDict:
+def read_config_sh_data(data: Union[bytes, str], filename: Optional[str] = None) -> CaseInsensitiveDict:
     config = CaseInsensitiveDict()
     lnnr = 0
     if isinstance(data, bytes):
@@ -276,7 +276,7 @@ def get_package_archs(package_tar_up_dir: str, limit_packages: Optional[Iterable
 
 # here starts the new compute-PATCHVERSION.py implementation
 
-def parse_series_conf(patchdir: BytesStr, series_conf: BytesStr) -> Iterable[str]:
+def parse_series_conf(patchdir: 'Union[str, PathLike[str]]', series_conf: 'Union[str, PathLike[str]]') -> Iterable[str]:
     """Parse the series.conf file, taking guards into account, and return a list of patch files"""
     # Use grep to extract patch file names from series.conf.
     # In a plain quilt series file the non-whitespace thing at the start of a line that is not a comment is
@@ -348,9 +348,8 @@ def parse_makefiles(diff_text: str) -> Iterable[Mapping[str, str]]:
 
     return changes
 
-def compute_patchversion(bindir: str, rpmdir: str, patchdir: str) -> SrcVersion:
+def compute_patchversion(bindir: 'Union[str, PathLike[str]]', rpmdir: 'Union[str, PathLike[str]]', patchdir: 'Union[str, PathLike[str]]') -> SrcVersion:
     """Compute patchversion from config.sh, series.conf and patch files"""
-    patchdir = str(patchdir)
     if not os.path.isdir(patchdir):
         raise FileNotFoundError('patch directory {} not found'.format(patchdir))
 
