@@ -1,0 +1,134 @@
+From: Siddharth Chintamaneni <sidchintamaneni@gmail.com>
+Date: Tue, 17 Nov 2026 00:17:32 +0000
+Subject: [PATCH] smb: client: fix busy dentry and inode on unmount from late
+ oplock break
+References: bsc#1012628
+Patch-mainline: 7.3.8
+Git-commit: a10ec8dba77799a0460a4b3dfcac040ac452a325
+
+commit a10ec8dba77799a0460a4b3dfcac040ac452a325 upstream.
+
+During unmount, cifs_kill_sb() flushes cifsoplockd_wq and deferredclose_wq
+before waiting on cifs_sb->outstanding_rreq for in-flight netfs I/O
+requests to finish their cleanup_work in cifs_free_request().
+
+While cifs_kill_sb() is waiting on outstanding_rreq, any cifsFileInfo
+referenced by an in-flight request (req->cfile) still has cfile->count >= 1
+and remains on tcon->openFileList. If the SMB server sends a lease or
+oplock break for that file during this window, the demultiplex thread
+(cifsd) finds cfile on tcon->openFileList and calls
+cifs_queue_oplock_break(cfile), which takes a new reference on cfile and
+queues cfile->oplock_break onto cifsoplockd_wq after cifsoplockd_wq was
+already flushed:
+
+  Thread 1 (umount)      Thread 2 (cifsd)       Thread 3 (workers)
+  -----------------      ----------------       ------------------
+  cifs_kill_sb()
+  flush(cifsoplockd_wq)
+  flush(deferredclose_wq)
+  wait(outstanding_rreq)
+    [blocks: rreq == 1]
+                         SMB2 Lease Break
+                         finds cfile on list
+                         cifs_queue_oplock_break()
+                           queue(cifsoplockd_wq)
+                           cifsFileInfo_get(cfile)
+                           [cfile->count: 1 -> 2]
+                                                cifs_oplock_break()
+                                                  ihold(inode)
+                                                cifs_free_request()
+                                                  cifsFileInfo_put()
+                                                  [cfile->count: 2 -> 1]
+                                                  dec(outstanding_rreq)
+    [wakes: rreq == 0]
+  flush(serverclose_wq)
+  flush(fileinfo_put_wq)
+  kill_anon_super(sb)
+    -> generic_shutdown_super()
+       BUG: Dentry still in use (1)
+       VFS: Busy inodes after unmount!
+
+Furthermore, cifs_oplock_break() itself holds the inode via ihold() after
+dropping cfile and may initiate writeback via filemap_fdatawrite(),
+spawning new netfs I/O requests.
+
+Fix this by counting queued oplock breaks in cifs_sb->outstanding_rreq
+from when cifs_queue_oplock_break() queues the work until
+cifs_oplock_break() finishes, so wait_var_event() in cifs_kill_sb() waits
+for both in-flight I/O requests and any late oplock breaks to complete.
+
+Fixes: 340cea84f691 ("cifs: open files should not hold ref on superblock")
+Cc: stable@vger.kernel.org
+Reported-by: Adam Kim <adamkim@microsoft.com>
+Signed-off-by: Siddharth Chintamaneni <sidchintamaneni@gmail.com>
+Signed-off-by: Paulo Alcantara <pc@manguebit.org>
+Signed-off-by: Greg Kroah-Hartman <gregkh@linuxfoundation.org>
+Signed-off-by: Jiri Slaby <jslaby@suse.cz>
+---
+ fs/smb/client/cifsfs.c | 10 +++++-----
+ fs/smb/client/file.c   |  2 ++
+ fs/smb/client/misc.c   |  6 +++++-
+ 3 files changed, 12 insertions(+), 6 deletions(-)
+
+diff --git a/fs/smb/client/cifsfs.c b/fs/smb/client/cifsfs.c
+index b912717668f4..2ee99d71c0ed 100644
+--- a/fs/smb/client/cifsfs.c
++++ b/fs/smb/client/cifsfs.c
+@@ -380,11 +380,11 @@ static void cifs_kill_sb(struct super_block *sb)
+ 		flush_workqueue(deferredclose_wq);
+ 
+ 		/*
+-		 * Wait for all in-flight netfs I/O requests to finish their
+-		 * cleanup_work so that any cifsFileInfo final puts they queue
+-		 * to fileinfo_put_wq/serverclose_wq have been queued, then
+-		 * drain the workqueue so the cfile dentry refs are dropped to
+-		 * avoid the busy dentry warning.
++		 * Wait for all in-flight netfs I/O requests and oplock breaks
++		 * to finish so that any cifsFileInfo final puts they queue to
++		 * fileinfo_put_wq/serverclose_wq have been queued, then drain
++		 * the workqueue so the cfile dentry refs are dropped to avoid
++		 * the busy dentry warning.
+ 		 */
+ 		wait_var_event(&cifs_sb->outstanding_rreq,
+ 			       !atomic_read(&cifs_sb->outstanding_rreq));
+diff --git a/fs/smb/client/file.c b/fs/smb/client/file.c
+index f2ab7618034e..1af93b691930 100644
+--- a/fs/smb/client/file.c
++++ b/fs/smb/client/file.c
+@@ -3848,6 +3848,8 @@ void cifs_oplock_break(struct work_struct *work)
+ out:
+ 	cifs_done_oplock_break(cinode);
+ 	iput(inode);
++	if (atomic_dec_and_test(&cifs_sb->outstanding_rreq))
++		wake_up_var(&cifs_sb->outstanding_rreq);
+ }
+ 
+ #ifdef CONFIG_SWAP
+diff --git a/fs/smb/client/misc.c b/fs/smb/client/misc.c
+index 71a233adade3..71c5c1228f45 100644
+--- a/fs/smb/client/misc.c
++++ b/fs/smb/client/misc.c
+@@ -373,6 +373,8 @@ void cifs_put_writer(struct cifsInodeInfo *cinode)
+  */
+ void cifs_queue_oplock_break(struct cifsFileInfo *cfile)
+ {
++	struct cifs_sb_info *cifs_sb = CIFS_SB(cfile->dentry);
++
+ 	/*
+ 	 * Bump the handle refcount now while we hold the
+ 	 * open_file_lock to enforce the validity of it for the oplock
+@@ -381,8 +383,10 @@ void cifs_queue_oplock_break(struct cifsFileInfo *cfile)
+ 	 *
+ 	 * Only take a reference if the work is actually queued.
+ 	 */
+-	if (queue_work(cifsoplockd_wq, &cfile->oplock_break))
++	if (queue_work(cifsoplockd_wq, &cfile->oplock_break)) {
+ 		cifsFileInfo_get(cfile);
++		atomic_inc(&cifs_sb->outstanding_rreq);
++	}
+ }
+ 
+ void cifs_done_oplock_break(struct cifsInodeInfo *cinode)
+-- 
+2.56.1
+
