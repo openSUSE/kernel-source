@@ -184,8 +184,13 @@ another file
             if not outs:
                 outs = inp
             sv = SrcVersion(inp)
+            self.assertEqual(sv.format(), outs)
             self.assertEqual(str(sv), outs)
             self.assertEqual(dict(sv), outd)
+            sb = SrcVersion(inp.encode())
+            self.assertEqual(sb.format(), outs.encode())
+            self.assertEqual(str(sb), outs)
+            self.assertEqual(dict(sb), {k: outd[k].encode() for k in outd})
 
 @unittest.skipIf(sys.version_info < (3, 6), 'This code uses type annotations, python 3.6+ required to parse')
 class TestComputePatchversion(unittest.TestCase):
@@ -265,6 +270,7 @@ patches.suse/no_such.patch
 patches.suse/sublevel_4 # change sublevel
 ''')
         ver = compute_patchversion(self.rpmdir, self.base, self.base)
+        self.assertEqual(b'1.2.4', ver.format())
         self.assertEqual('1.2.4', str(ver))
 
     def test_empty(self) -> None:

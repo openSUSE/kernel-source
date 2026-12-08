@@ -44,7 +44,7 @@ if sys.version_info < (3, 6):
 # pylint: disable=line-too-long, missing-function-docstring, unspecified-encoding
 # pylint: disable=consider-using-f-string, consider-using-sys-exit
 
-from typing import cast, Any, List, Iterable, TypeVar, Union, Mapping, Dict, Iterator, Tuple, Optional, Sequence, NoReturn
+from typing import cast, Any, Dict, Generic, Iterable, Iterator, List, Mapping, NamedTuple, NoReturn, Optional, TypeVar, Sequence, Tuple, Union
 if sys.version_info >= (3, 13):
     from typing import TypeIs
 else:
@@ -123,16 +123,17 @@ def read_source_timestamp(directory: PathSpec[BytesStr]) -> Mapping[str, str]:
     config = cp['section']
     return config
 
-class SrcVersion:
+class SrcVersion(Generic[BytesStr]):
     """Class, defining a source code version, allows parsing from string, updating single values
     and returns the resulting version as string repr"""
-    def __init__(self, version_str: str):
-        self.version = '0'
-        self.patchlevel = '0'
-        self.sublevel = '0'
-        self.extraversion = ''
+    def __init__(self, version_str: BytesStr):
+        self.is_bytes = isinstance(version_str, bytes)
+        self.version: BytesStr = cast(BytesStr, b'0' if self.is_bytes else '0')
+        self.patchlevel: BytesStr = cast(BytesStr, b'0' if self.is_bytes else '0')
+        self.sublevel: BytesStr = cast(BytesStr, b'0' if self.is_bytes else '0')
+        self.extraversion: BytesStr = cast(BytesStr, b'' if self.is_bytes else '')
         self._partlist = ('version', 'patchlevel', 'sublevel', 'extraversion')
-        pattern = re.compile(r'''
+        re_str = r'''
             ^                           # Start of line
             (?P<version>\d+)            # Required: version number
             \.                          # Required: version dot
@@ -142,25 +143,32 @@ class SrcVersion:
             )?                          # End of group
             (?P<extraversion>-.*)?      # Optional: extra version
             $                           # End of line
-        ''', re.VERBOSE)
-
-        match = re.match(pattern, version_str)
+        '''
+        match = re.match(re.compile(cast(BytesStr, re_str.encode() if self.is_bytes else re_str), re.VERBOSE),
+                         version_str)
         if not match:
-            raise ValueError('Invalid version str: "{}". Expecting X[.Y][.Z][-extra]'.format(version_str))
+            raise ValueError('Invalid version str: {!r}. Expecting X[.Y][.Z][-extra]'.format(version_str))
         for part in self._partlist:
-            value = match.group(part)
+            value: BytesStr = match.group(part)
             if value is not None:
                 self.update(part, value)
 
-    def update(self, part:str, value:str) -> None:
+    def update(self, part:str, value:BytesStr) -> None:
         """Update a specific version component to a new value"""
         if part in self._partlist:
             setattr(self, part, value)
 
-    def __str__(self) -> str:
-        return '{version}.{patchlevel}.{sublevel}{extraversion}'.format(**self.__dict__)
+    def format(self) -> BytesStr:
+        return cast(BytesStr,
+                    (b'%(version)b.%(patchlevel)b.%(sublevel)b%(extraversion)b' if self.is_bytes else
+                     '%(version)s.%(patchlevel)s.%(sublevel)s%(extraversion)s'
+               )) % CaseInsensitiveDict(**self.__dict__)
 
-    def __iter__(self) -> Iterator[Tuple[str, str]]:
+    def __str__(self) -> str:
+        # here mypy complains about redundant cast but complains about wrong method without a cast
+        return cast(bytes, self.format()).decode() if self.is_bytes else cast(str, self.format())  # type: ignore[redundant-cast]
+
+    def __iter__(self) -> Iterator[Tuple[str, BytesStr]]:
         for index, item in self.__dict__.items():
             if index in self._partlist:
                 yield index, item
@@ -187,9 +195,6 @@ class IterableBytesAsStr(Iterable[str]):
 class CaseInsensitiveDict(Dict[Union[bytes, str], bytes]):
     def ein(self, thing: Union[bytes, str]) -> bytes:
         return thing.encode() if isinstance(thing, str) else thing
-
-    def din(self, thing: Union[bytes, str]) -> str:
-        return thing.decode(errors='replace') if isinstance(thing, bytes) else thing
 
     def __init__(self, *args: DSI[BytesStr], **kwargs: BytesStr):
         self.update(*args, **kwargs)
@@ -238,8 +243,8 @@ class CaseInsensitiveDict(Dict[Union[bytes, str], bytes]):
             return False
         raise ValueError('Do not know how to interpret "%r" as boolean' % (value,))
 
-    def getversion(self, key: Union[bytes, str]) -> SrcVersion:
-        return SrcVersion(self.get(self.din(key)))
+    def getversion(self, key: BytesStr) -> SrcVersion[BytesStr]:
+        return SrcVersion(self.get(key))
 
 def read_config_sh(package_tar_up_dir: PathSpec[BytesStr]) -> CaseInsensitiveDict:
     """Parse config.sh file and return a dict with key value pairs"""
@@ -367,11 +372,15 @@ def parse_series_conf(patchdir: PathSpec[BytesStr], series_conf: AnyPathSpec) ->
     patchlist: Sequence[BytesStr] = [cast(BytesStr, p if is_bytes else p.decode()) for p in output.splitlines()]
     return patchlist
 
-def parse_makefiles(diff_text: str) -> Iterable[Mapping[str, str]]:
+class VarChange(NamedTuple):
+    variable: str
+    value: bytes
+
+def parse_makefiles(diff_text: bytes) -> Iterable[VarChange]:
     """Locate changes to the toplevel Makefile in a unified diff file
     return applied changesets to the linux kernel version variables"""
     # match top level Makefile
-    makefile_target = re.compile(r'''
+    makefile_target = re.compile(rb'''
         ^                   # Anchor a start of line
         (---|\+\+\+)        # Match either +++ or ---
         \s+                 # Skip blinks
@@ -379,7 +388,7 @@ def parse_makefiles(diff_text: str) -> Iterable[Mapping[str, str]]:
         ( |\t|$)            # May end in a blank, tab or end of line
     ''', re.VERBOSE)
     # match variable change pattern
-    var_pattern = re.compile(r'''
+    var_pattern = re.compile(rb'''
         ^                   # Anchor at start of line
         \+                  # Required: we care about additions ('+') only
         \s*                 # Skip optional blanks
@@ -392,25 +401,25 @@ def parse_makefiles(diff_text: str) -> Iterable[Mapping[str, str]]:
     changes = []
 
     for line in diff_text.splitlines():
-        if line.startswith(('--- ', '+++ ')):
+        if line.startswith((b'--- ', b'+++ ')):
             in_makefile = bool(makefile_target.match(line))
 
         if not in_makefile:
             continue
 
-        if line.startswith((' ', '@@')):
+        if line.startswith((b' ', b'@@')):
             continue
 
         # extract version variable changes
         match = var_pattern.match(line)
         if match:
             changes.append(
-                {
+                VarChange(
                     # which variable (and avoid shouting loudly)
-                    'variable': match.group('key').lower(),
+                    variable = match.group('key').lower().decode(),
                     # added (new) or removed (old) value
-                    'value': match.group('value').strip(),
-                }
+                    value = match.group('value').strip(),
+                )
             )
 
     return changes
@@ -418,7 +427,7 @@ def parse_makefiles(diff_text: str) -> Iterable[Mapping[str, str]]:
 ABytesStr = TypeVar('ABytesStr', str, bytes)
 BBytesStr = TypeVar('BBytesStr', str, bytes)
 
-def compute_patchversion(bindir: PathSpec[ABytesStr], rpmdir: PathSpec[BBytesStr], patchdir: PathSpec[BytesStr]) -> SrcVersion:
+def compute_patchversion(bindir: PathSpec[ABytesStr], rpmdir: PathSpec[BBytesStr], patchdir: PathSpec[BytesStr]) -> SrcVersion[bytes]:
     """Compute patchversion from config.sh, series.conf and patch files"""
     if not os.path.isdir(patchdir):
         raise FileNotFoundError('patch directory {} not found'.format(path_to_str(patchdir)))
@@ -427,7 +436,7 @@ def compute_patchversion(bindir: PathSpec[ABytesStr], rpmdir: PathSpec[BBytesStr
     config = read_config_sh(bindir)
 
     # determine kernel base source code version
-    src_version = config.getversion('srcversion')
+    src_version = config.getversion(b'srcversion')
 
     # fetch patch files from series.conf
     series_conf = path_join_str(rpmdir, 'series.conf')
@@ -437,7 +446,7 @@ def compute_patchversion(bindir: PathSpec[ABytesStr], rpmdir: PathSpec[BBytesStr
     changes = []
     for patch in patches:
         patch = os.path.join(patchdir, patch)
-        with open(patch, 'r') as f:
+        with open(patch, 'rb') as f:
             patch_data = f.read()
             changeset = parse_makefiles(patch_data)
             if changeset:
@@ -446,7 +455,7 @@ def compute_patchversion(bindir: PathSpec[ABytesStr], rpmdir: PathSpec[BBytesStr
     # iterate over all changesets, and apply them
     for changeset in changes:
         for ch in changeset:
-            src_version.update(ch['variable'], ch['value'])
+            src_version.update(ch.variable, ch.value)
 
     return src_version
 
