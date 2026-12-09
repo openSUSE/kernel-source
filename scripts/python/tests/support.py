@@ -3,9 +3,9 @@
 from pathlib import Path
 
 
-def testdir():
+def testdir() -> Path:
     return Path(__file__).parent
 
 
-def kutildir():
+def kutildir() -> Path:
     return testdir() / 'kutil'
