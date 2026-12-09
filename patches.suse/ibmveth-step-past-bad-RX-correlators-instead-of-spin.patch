@@ -1,0 +1,350 @@
+From: Mingming Cao <mmc@linux.ibm.com>
+Date: Tue, 13 Oct 2026 11:29:21 -0700
+Subject: ibmveth: step past bad RX correlators instead of spinning or oopsing
+Patch-mainline: v7.4-rc1
+Git-commit: c9b95adc755f2396307be676ce838161fb011986
+References: CVE-2026-142898 bsc#1292996
+
+ibmveth_poll() mishandles a bad RX correlator from PHYP in two ways.
+
+If harvest fails or ibmveth_rxq_get_buffer() returns NULL, poll
+breaks out without advancing the ring and restarts on the same slot
+forever. For an out-of-range correlator it also fires a WARN_ON() and
+schedules a reset each pass, but the reset is queued on that CPU and
+never runs, and the CPU stalls RCU, so RTNL holders hang too. This
+dates from the first commit in Fixes:, which turned the BUG_ON()s
+here into WARN_ON() plus a reset.
+
+The range check also accepts a correlator naming an inactive buffer
+pool (pools 2 and 3 by default), whose skbuff array is NULL, so the
+lookup dereferences NULL in softirq. Pools became inactive with the
+second commit in Fixes:.
+
+Validate the correlator in one helper that also rejects a pool with
+no skbuff array. On a bad slot, advance the ring, count the drop in
+rx_dropped and still schedule the reset, which rebuilds the pools.
+The slot has moved, so stay in the budget loop and count it in
+frames_processed. Breaking out would complete NAPI, re-arm, and
+napi_schedule() with budget left. When the final check finds more
+work, queue the NAPI and return instead of going back to
+restart_poll: after napi_complete_done() the NAPI is no longer this
+call's, and with threaded NAPI and busy polling the kthread can
+already be polling it on another CPU. frames_processed is below
+budget there, so busy_poll_stop() does not queue it a second time.
+Mask the interrupt before queueing, as ibmveth_interrupt() does;
+masking after napi_schedule() could land after that kthread has
+finished and unmasked, leaving RX masked with nothing scheduled.
+
+Drop a frame whose offset + length does not fit the pool buffer:
+copybreak would read past the RX buffer and skb_put() would BUG().
+Also drop one shorter than an Ethernet header, which eth_type_trans()
+would read past. Read the correlator once per slot and use that value
+for the lookup, the bound and the harvest.
+
+The base driver never checked frame bounds, and they have not been
+seen in the field, so they have no Fixes: tag of their own. The tags
+below are for the correlator hang.
+
+The correlator comes from PHYP, and with the ring advancing a burst
+of bad slots would WARN once per slot (and panic with
+panic_on_warn), so use a ratelimited netdev_err() instead. Also free
+the rx_copybreak skb if harvest fails there.
+
+Add a KUnit case for harvest advancing on errors and extend the
+existing cases to an inactive pool. Run against the unfixed driver,
+with the calls changed back to its signatures, the first fails and
+the others oops.
+
+Found in review of the ibmveth multi-queue RX series (the frame bound by
+the Sashiko review of v2 of this series) and confirmed by code
+inspection and the KUnit cases above. Hitting either correlator bug
+needs PHYP to return a bad correlator, so neither was reproduced on
+hardware. Tested with KUnit on qemu pseries (ppc64le), and on a POWER10
+LPAR with a ping flood and MTU changes under traffic. No kernel
+selftests cover ibmveth.
+
+Fixes: 2c91e2319ed9 ("net: ibmveth: Reset the adapter when unexpected states are detected")
+Fixes: 860f242eb534 ("[PATCH] ibmveth change buffer pools dynamically")
+Signed-off-by: Mingming Cao <mmc@linux.ibm.com>
+Link: https://patch.msgid.link/20261013182926.30417-5-mmc@linux.ibm.com
+Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+Acked-by: Thomas Bogendoerfer <tbogendoerfer@suse.de>
+---
+ drivers/net/ethernet/ibm/ibmveth.c |  168 +++++++++++++++++++++++++++----------
+ 1 file changed, 127 insertions(+), 41 deletions(-)
+
+--- a/drivers/net/ethernet/ibm/ibmveth.c
++++ b/drivers/net/ethernet/ibm/ibmveth.c
+@@ -148,6 +148,13 @@ static inline int ibmveth_rxq_frame_leng
+ 	return be32_to_cpu(adapter->rx_queue.queue_addr[adapter->rx_queue.index].length);
+ }
+ 
++static u64 ibmveth_rxq_correlator(struct ibmveth_adapter *adapter)
++{
++	unsigned int idx = adapter->rx_queue.index;
++
++	return READ_ONCE(adapter->rx_queue.queue_addr[idx].correlator);
++}
++
+ static inline int ibmveth_rxq_csum_good(struct ibmveth_adapter *adapter)
+ {
+ 	return ibmveth_rxq_flags(adapter) & IBMVETH_RXQ_CSUM_GOOD;
+@@ -378,6 +385,37 @@ static void ibmveth_free_buffer_pool(str
+ 	}
+ }
+ 
++/* The correlator comes back from PHYP; a bad one schedules a reset. */
++static bool ibmveth_rxq_correlator_valid(struct ibmveth_adapter *adapter,
++					 u64 correlator)
++{
++	unsigned int index = correlator & 0xffffffffUL;
++	unsigned int pool = correlator >> 32;
++
++	/* An inactive pool keeps its size but has no skbuff array. */
++	if (pool < IBMVETH_NUM_BUFF_POOLS &&
++	    index < adapter->rx_buff_pool[pool].size &&
++	    adapter->rx_buff_pool[pool].skbuff)
++		return true;
++
++	if (net_ratelimit())
++		netdev_err(adapter->netdev,
++			   "invalid RX correlator %llx, resetting\n",
++			   correlator);
++	schedule_work(&adapter->work);
++	return false;
++}
++
++static void ibmveth_rxq_no_skb(struct ibmveth_adapter *adapter,
++			       u64 correlator)
++{
++	if (net_ratelimit())
++		netdev_err(adapter->netdev,
++			   "no buffer for RX correlator %llx, resetting\n",
++			   correlator);
++	schedule_work(&adapter->work);
++}
++
+ /**
+  * ibmveth_remove_buffer_from_pool - remove a buffer from a pool
+  * @adapter: adapter instance
+@@ -386,7 +424,8 @@ static void ibmveth_free_buffer_pool(str
+  *
+  * Return:
+  * * %0       - success
+- * * %-EINVAL - correlator maps to pool or index out of range
++ * * %-EINVAL - correlator maps to pool or index out of range, or to an
++ *              inactive pool
+  * * %-EFAULT - pool and index map to null skb
+  */
+ static int ibmveth_remove_buffer_from_pool(struct ibmveth_adapter *adapter,
+@@ -397,15 +436,12 @@ static int ibmveth_remove_buffer_from_po
+ 	unsigned int free_index;
+ 	struct sk_buff *skb;
+ 
+-	if (WARN_ON(pool >= IBMVETH_NUM_BUFF_POOLS) ||
+-	    WARN_ON(index >= adapter->rx_buff_pool[pool].size)) {
+-		schedule_work(&adapter->work);
++	if (!ibmveth_rxq_correlator_valid(adapter, correlator))
+ 		return -EINVAL;
+-	}
+ 
+ 	skb = adapter->rx_buff_pool[pool].skbuff[index];
+-	if (WARN_ON(!skb)) {
+-		schedule_work(&adapter->work);
++	if (!skb) {
++		ibmveth_rxq_no_skb(adapter, correlator);
+ 		return -EFAULT;
+ 	}
+ 
+@@ -439,51 +475,56 @@ static int ibmveth_remove_buffer_from_po
+ 	return 0;
+ }
+ 
+-/* get the current buffer on the rx queue */
+-static inline struct sk_buff *ibmveth_rxq_get_buffer(struct ibmveth_adapter *adapter)
++/* get the buffer for @correlator, read once from the current rx queue entry */
++static struct sk_buff *ibmveth_rxq_get_buffer(struct ibmveth_adapter *adapter,
++					      u64 correlator)
+ {
+-	u64 correlator = adapter->rx_queue.queue_addr[adapter->rx_queue.index].correlator;
+ 	unsigned int pool = correlator >> 32;
+ 	unsigned int index = correlator & 0xffffffffUL;
++	struct sk_buff *skb;
+ 
+-	if (WARN_ON(pool >= IBMVETH_NUM_BUFF_POOLS) ||
+-	    WARN_ON(index >= adapter->rx_buff_pool[pool].size)) {
+-		schedule_work(&adapter->work);
++	if (!ibmveth_rxq_correlator_valid(adapter, correlator))
+ 		return NULL;
+-	}
+ 
+-	return adapter->rx_buff_pool[pool].skbuff[index];
++	skb = adapter->rx_buff_pool[pool].skbuff[index];
++	if (!skb)
++		ibmveth_rxq_no_skb(adapter, correlator);
++	return skb;
++}
++
++static void ibmveth_rxq_advance(struct ibmveth_adapter *adapter)
++{
++	if (++adapter->rx_queue.index == adapter->rx_queue.num_slots) {
++		adapter->rx_queue.index = 0;
++		adapter->rx_queue.toggle = !adapter->rx_queue.toggle;
++	}
+ }
+ 
+ /**
+  * ibmveth_rxq_harvest_buffer - Harvest buffer from pool
+  *
+- * @adapter: pointer to adapter
+- * @reuse:   whether to reuse buffer
++ * @adapter:    pointer to adapter
++ * @correlator: correlator of the current rx queue entry, as read by poll
++ * @reuse:      whether to reuse buffer
+  *
+  * Context: called from ibmveth_poll
+  *
++ * The ring advances even on error, so poll does not return to a bad
++ * slot before the scheduled reset can run.
++ *
+  * Return:
+  * * %0    - success
+  * * other - non-zero return from ibmveth_remove_buffer_from_pool
+  */
+ static int ibmveth_rxq_harvest_buffer(struct ibmveth_adapter *adapter,
+-				      bool reuse)
++				      u64 correlator, bool reuse)
+ {
+-	u64 cor;
+ 	int rc;
+ 
+-	cor = adapter->rx_queue.queue_addr[adapter->rx_queue.index].correlator;
+-	rc = ibmveth_remove_buffer_from_pool(adapter, cor, reuse);
+-	if (unlikely(rc))
+-		return rc;
+-
+-	if (++adapter->rx_queue.index == adapter->rx_queue.num_slots) {
+-		adapter->rx_queue.index = 0;
+-		adapter->rx_queue.toggle = !adapter->rx_queue.toggle;
+-	}
++	rc = ibmveth_remove_buffer_from_pool(adapter, correlator, reuse);
++	ibmveth_rxq_advance(adapter);
+ 
+-	return 0;
++	return rc;
+ }
+ 
+ static int ibmveth_register_logical_lan(struct ibmveth_adapter *adapter,
+@@ -1386,31 +1427,60 @@ static int ibmveth_poll(struct napi_stru
+ 	struct net_device *netdev = adapter->netdev;
+ 	int frames_processed = 0;
+ 	unsigned long lpar_rc;
++	u64 correlator;
+ 	u16 mss = 0;
++	int rc;
+ 
+-restart_poll:
+ 	while (frames_processed < budget) {
+ 		if (!ibmveth_rxq_pending_buffer(adapter))
+ 			break;
+ 
+ 		smp_rmb();
++		correlator = ibmveth_rxq_correlator(adapter);
+ 		if (!ibmveth_rxq_buffer_valid(adapter)) {
+ 			wmb(); /* suggested by larson1 */
+ 			adapter->rx_invalid_buffer++;
+ 			netdev_dbg(netdev, "recycling invalid buffer\n");
+-			if (unlikely(ibmveth_rxq_harvest_buffer(adapter, true)))
+-				break;
++			rc = ibmveth_rxq_harvest_buffer(adapter, correlator, true);
++			if (unlikely(rc)) {
++				netdev->stats.rx_dropped++;
++				frames_processed++;
++				continue;
++			}
+ 		} else {
+ 			struct sk_buff *skb, *new_skb;
+ 			int length = ibmveth_rxq_frame_length(adapter);
+ 			int offset = ibmveth_rxq_frame_offset(adapter);
+ 			int csum_good = ibmveth_rxq_csum_good(adapter);
+ 			int lrg_pkt = ibmveth_rxq_large_packet(adapter);
++			unsigned int pool, room, off, len;
+ 			__sum16 iph_check = 0;
+ 
+-			skb = ibmveth_rxq_get_buffer(adapter);
+-			if (unlikely(!skb))
+-				break;
++			skb = ibmveth_rxq_get_buffer(adapter, correlator);
++			if (unlikely(!skb)) {
++				ibmveth_rxq_advance(adapter);
++				netdev->stats.rx_dropped++;
++				frames_processed++;
++				continue;
++			}
++
++			pool = correlator >> 32;
++			room = min_t(unsigned int, skb_tailroom(skb),
++				     adapter->rx_buff_pool[pool].buff_size);
++			off = offset;
++			len = length;
++			if (unlikely(len < ETH_HLEN || off >= room ||
++				     len > room - off)) {
++				if (net_ratelimit())
++					netdev_err(netdev,
++						   "bad RX frame offset %u length %u (buffer %u), dropping\n",
++						   off, len, room);
++				ibmveth_rxq_harvest_buffer(adapter, correlator,
++							   true);
++				netdev->stats.rx_dropped++;
++				frames_processed++;
++				continue;
++			}
+ 
+ 			/* if the large packet bit is set in the rx queue
+ 			 * descriptor, the mss will be written by PHYP eight
+@@ -1434,12 +1504,25 @@ restart_poll:
+ 				if (rx_flush)
+ 					ibmveth_flush_buffer(skb->data,
+ 						length + offset);
+-				if (unlikely(ibmveth_rxq_harvest_buffer(adapter, true)))
+-					break;
++				rc = ibmveth_rxq_harvest_buffer(adapter,
++								correlator,
++								true);
++				if (unlikely(rc)) {
++					dev_kfree_skb_any(new_skb);
++					netdev->stats.rx_dropped++;
++					frames_processed++;
++					continue;
++				}
+ 				skb = new_skb;
+ 			} else {
+-				if (unlikely(ibmveth_rxq_harvest_buffer(adapter, false)))
+-					break;
++				rc = ibmveth_rxq_harvest_buffer(adapter,
++								correlator,
++								false);
++				if (unlikely(rc)) {
++					netdev->stats.rx_dropped++;
++					frames_processed++;
++					continue;
++				}
+ 				skb_reserve(skb, offset);
+ 			}
+ 
+@@ -1495,10 +1578,13 @@ restart_poll:
+ 		goto out;
+ 	}
+ 
+-	if (ibmveth_rxq_pending_buffer(adapter) && napi_schedule(napi)) {
++	/* Mask before queueing, as ibmveth_interrupt() does: a threaded
++	 * NAPI can start polling, and unmask, as soon as it is queued.
++	 */
++	if (ibmveth_rxq_pending_buffer(adapter) && napi_schedule_prep(napi)) {
+ 		lpar_rc = h_vio_signal(adapter->vdev->unit_address,
+ 				       VIO_IRQ_DISABLE);
+-		goto restart_poll;
++		__napi_schedule(napi);
+ 	}
+ 
+ out:
