@@ -31,12 +31,14 @@ BuildRequires:  %{python_module PyYAML}
 # certifi is needed by pygit2
 BuildRequires:  %{python_module certifi}
 BuildRequires:  %{python_module flit-core >= 3.11}
+BuildRequires:  %{python_module kutil}
 BuildRequires:  %{python_module pip}
 BuildRequires:  %{python_module pygit2}
 BuildRequires:  %{python_module pytest}
 BuildRequires:  fdupes
 BuildRequires:  python-rpm-macros
 Requires:       python-PyYAML
+Requires:       python-kutil
 # certifi is needed by pygit2
 Requires:       python-certifi
 Requires:       python-pygit2
