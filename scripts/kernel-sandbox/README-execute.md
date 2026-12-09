@@ -37,6 +37,13 @@ box).
 
 ## Prerequisites
 
+**Python >= 3.11 is required.** Older interpreters (notably the default
+`python3` 3.6 on SLE15) are not supported: `kernel-sandbox` exits with an
+apology and its test-suite is not run there. The interpreter is picked by the
+shebang, so on SLE15 install `python311` and start it explicitly with
+`python3.11 kernel-sandbox ...`. SLE16 and Tumbleweed ship a new enough default
+`python3`.
+
 Before running the pipeline, ensure you have the required dependencies installed
 on your host system:
 

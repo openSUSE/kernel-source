@@ -66,7 +66,7 @@ version = '%{version}'
 license = '%license'
 readme = 'README-execute.md'
 authors = [{name = 'SUSE Kernel maintainers', email = 'kernel@suse.de'}]
-requires-python = '>=3.6'
+requires-python = '>=3.11'
 
 [project.urls]
 source = 'https://github.com/openSUSE/kernel-source/tree/scripts/scripts'
