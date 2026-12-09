@@ -69,6 +69,34 @@ def _write_script(path, body, shebang="#!/bin/sh"):
     return path
 
 
+class TestResolveScript(unittest.TestCase):
+    """older kernel-source branches ship scripts/<name>.sh, newer ones scripts/<name> (+ a .sh symlink to a stub)"""
+
+    def setUp(self):
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.workspace = Path(self.tmp_dir.name)
+        (self.workspace / "scripts").mkdir()
+
+    def tearDown(self):
+        self.tmp_dir.cleanup()
+
+    def test_unsuffixed_name_wins_over_deprecated_symlink(self):
+        _write_script(self.workspace / "scripts" / "deprecated-shell", "exit 1")
+        _write_script(self.workspace / "scripts" / "tar-up", "exit 0")
+        (self.workspace / "scripts" / "tar-up.sh").symlink_to("deprecated-shell")
+        self.assertEqual("./scripts/tar-up", pipeline_engines.resolve_script(self.workspace, "tar-up"))
+
+    def test_falls_back_to_sh_suffix(self):
+        _write_script(self.workspace / "scripts" / "sequence-patch.sh", "exit 0")
+        self.assertEqual("./scripts/sequence-patch.sh", pipeline_engines.resolve_script(self.workspace, "sequence-patch"))
+
+    def test_dangling_and_non_executable_candidates_are_skipped(self):
+        (self.workspace / "scripts" / "tar-up").symlink_to("does-not-exist")
+        (self.workspace / "scripts" / "tar-up.sh").write_text("#!/bin/sh\n")  # not executable
+        with self.assertRaisesRegex(PipelineError, r"^Neither scripts/tar-up nor scripts/tar-up\.sh is executable"):
+            pipeline_engines.resolve_script(self.workspace, "tar-up")
+
+
 class MockContainerEngine:
     """Helper for ContainerEngine that records execute_command() calls, pull_calls"""
     last_instance = None
@@ -556,6 +584,16 @@ class TestRunOscBuild(unittest.TestCase):
         with self.assertRaises(PipelineError) as ctx_err:
             BuildEngine()._run_osc_build(ctx, "-marker")
         self.assertEqual("Host RPM build failed with exit code 5", str(ctx_err.exception))
+
+    def test_tar_up_sh_fallback_omits_unsupported_git_option(self):
+        ctx = self._ctx(obs_project="openSUSE:Factory", ibs_project="SUSE:SLFO:Main")
+        self._mock_ibs_reachable(False)
+        args_file = self.workspace / "tar-up-args"
+        _write_script(self.workspace / "scripts" / "tar-up.sh", f"echo \"$@\" > '{args_file}'\nexit 5")
+
+        with self.assertRaises(PipelineError):
+            BuildEngine()._run_osc_build(ctx, "-marker")
+        self.assertEqual("-d kernel-source", args_file.read_text().strip())
 
     def test_ibs_reachable_but_not_configured_falls_back_to_obs(self):
         ctx = self._ctx(ibs_project=None, obs_project="openSUSE:Factory")
