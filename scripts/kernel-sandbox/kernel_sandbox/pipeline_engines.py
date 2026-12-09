@@ -110,7 +110,6 @@ class BuildEngine:
     def _execute_fast(self, ctx):
         artifacts_dir = ctx.artifacts_dir
         fast_kernel_cache = artifacts_dir / ctx.kernel_image_name
-        initrd_cache = artifacts_dir / "initrd_custom.gz"
 
         config_path = Path(ctx.workspace) / "config" / ctx.arch / ctx.config_flavor
         if not config_path.exists():
