@@ -177,14 +177,21 @@ class BuildEngine:
             logger.info(f"Container image: {ctx.container_image}")
 
             sequence_patch = resolve_script(ctx.workspace, "sequence-patch")
-            seq_cmd = [
-                sequence_patch, "-d", f"kernel-sandbox-sp-{ctx.commit_hash[:7]}-{ctx.arch}-{ctx.config_flavor}",
-                f"--config={ctx.arch}-{ctx.config_flavor}", "--rapid"]
-            logger.info(f"[BUILD] Running {Path(sequence_patch).name} on host, cmd: " + get_printable_cmd(seq_cmd))
-            try:
-                subprocess.run(seq_cmd, check=True, cwd=ctx.workspace)
-            except subprocess.CalledProcessError as e:
-                raise PipelineError(f"{Path(sequence_patch).name} failed with exit code {e.returncode}")
+            sp_name = Path(sequence_patch).name
+            apply_opts = ("--rapid", "--fast")
+            for apply_opt in apply_opts:
+                seq_cmd = [
+                    sequence_patch, "-d", f"kernel-sandbox-sp-{ctx.commit_hash[:7]}-{ctx.arch}-{ctx.config_flavor}",
+                    f"--config={ctx.arch}-{ctx.config_flavor}", apply_opt]
+                logger.info(f"[BUILD] Running {sp_name} on host, cmd: " + get_printable_cmd(seq_cmd))
+                try:
+                    subprocess.run(seq_cmd, check=True, cwd=ctx.workspace)
+                    break
+                except subprocess.CalledProcessError as e:
+                    if apply_opt == apply_opts[-1]:
+                        raise PipelineError(f"{sp_name} failed with exit code {e.returncode}")
+                    logger.warning(
+                        f"{sp_name} {apply_opt} failed with exit code {e.returncode}, retrying with {apply_opts[-1]}")
 
             # workspace / f"kernel-sandbox-sp-{commit_hash[:7]}-{arch}-{config_flavor}" / "current"
             # can be safely assumed after a sequence-patch

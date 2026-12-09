@@ -220,6 +220,38 @@ class TestBuildEngineExecuteFast(unittest.TestCase):
             BuildEngine()._execute_fast(ctx)
         self.assertEqual("sequence-patch failed with exit code 3", str(ctx_err.exception))
 
+    def test_sequence_patch_falls_back_to_fast_when_rapid_fails(self):
+        ctx = self._ctx()
+        self._write_config(ctx)
+        sp_dir = self.workspace / f"kernel-sandbox-sp-{ctx.commit_hash[:7]}-{ctx.arch}-{ctx.config_flavor}" / "current"
+        args_log = self.workspace / "sp-args"
+        _write_script(  # like SLE11-SP2's sequence-patch.sh: getopt rejects --rapid
+            self.workspace / "scripts" / "sequence-patch.sh",
+            f"echo \"$@\" >> '{args_log}'\n"
+            "case \" $* \" in *' --rapid '*) exit 1;; esac\n"
+            f"mkdir -p '{sp_dir}'\ntouch '{sp_dir}/.config'")
+        built_kernel = sp_dir / "arch" / ctx.boot_arch / "boot" / ctx.build_image_name
+        built_kernel.parent.mkdir(parents=True)
+        built_kernel.write_text("mock-bzImage-bytes")
+
+        with self.assertLogs("kernel_sandbox", level="WARNING") as log_ctx:
+            BuildEngine()._execute_fast(ctx)
+
+        base = "-d kernel-sandbox-sp-abc1234-x86_64-default --config=x86_64-default"
+        self.assertEqual([f"{base} --rapid", f"{base} --fast"], args_log.read_text().splitlines())
+        self.assertTrue(any("--rapid failed with exit code 1, retrying with --fast" in msg for msg in log_ctx.output))
+        self.assertTrue((ctx.artifacts_dir / ctx.kernel_image_name).exists())
+
+    def test_sequence_patch_failing_with_rapid_and_fast_raises(self):
+        ctx = self._ctx()
+        self._write_config(ctx)
+        args_log = self.workspace / "sp-args"
+        _write_script(self.workspace / "scripts" / "sequence-patch", f"echo \"$@\" >> '{args_log}'\nexit 3")
+
+        with self.assertRaisesRegex(PipelineError, r"^sequence-patch failed with exit code 3$"):
+            BuildEngine()._execute_fast(ctx)
+        self.assertEqual(["--rapid", "--fast"], [line.split()[-1] for line in args_log.read_text().splitlines()])
+
     def test_missing_config_after_sequence_patch_raises(self):
         ctx = self._ctx()
         self._write_config(ctx)
