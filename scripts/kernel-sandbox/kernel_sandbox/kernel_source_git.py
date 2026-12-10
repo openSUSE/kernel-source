@@ -5,6 +5,7 @@ from pygit2 import Oid, Tree, Blob, Reference, Branch, InvalidSpecError, GitErro
 from pygit2 import Object as GitObject
 
 from kernel_sandbox.console import get_logger
+from kutil.config import CaseInsensitiveDict, read_config_sh_data
 
 logger = get_logger(__name__)
 
@@ -81,28 +82,15 @@ class Repository(pygit2.Repository):
 
     def parse_config_sh(self, target):
         """
-        Parser - target's rpm/config.sh
+        Parse target's rpm/config.sh with the kutil parser.
+        Returns a case-insensitive dict, empty if target has no rpm/config.sh.
+        Raises ValueError for a malformed config.sh.
         """
-        config_sh_vars_dict = {}
         filepath = "rpm/config.sh"
-        config_sh_content = self.get_blob(target, filepath)
-        if not config_sh_content:
-            return config_sh_vars_dict
-        lines = config_sh_content.data.decode("utf-8", errors="ignore").splitlines()
-        for line in lines:
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            if "=" in line:
-                key, val = line.split("=", 1)
-                key = key.strip()
-                val = val.strip()
-                # Strip quotes if present
-                if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
-                    val = val[1:-1]
-                config_sh_vars_dict[key] = val
-
-        return config_sh_vars_dict
+        blob = self.get_blob(target, filepath)
+        if blob is None:
+            return CaseInsensitiveDict()
+        return read_config_sh_data(blob.data, f"{target}:{filepath}")
 
     def prune_stale_worktrees(self):
         """
