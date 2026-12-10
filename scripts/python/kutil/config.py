@@ -32,6 +32,11 @@ Copyright: (c)2026 by {company}
 Author: {author}
 License: {license}
 """
+
+import sys
+if sys.version_info < (3, 6):
+    raise RuntimeError('python 3.6 or later required')
+
 #
 # vim:set et ts=8 sw=4:
 #
@@ -39,6 +44,22 @@ License: {license}
 # pylint: disable=line-too-long, missing-function-docstring, unspecified-encoding
 # pylint: disable=consider-using-f-string, consider-using-sys-exit
 
+from typing import cast, Any, Dict, Generic, Iterable, Iterator, List, Mapping, NamedTuple, NoReturn, Optional, TypeVar, Sequence, Tuple, Union
+if sys.version_info >= (3, 13):
+    from typing import TypeIs
+else:
+    try:
+        from typing_extensions import TypeIs
+    except:
+        None
+if sys.version_info >= (3, 15):
+    from typing import TypeForm
+else:
+    try:
+        from typing_extensions import TypeForm
+    except:
+        None
+from os import PathLike
 import configparser
 import subprocess
 import shlex
@@ -47,50 +68,72 @@ import os
 
 # some commonly used functions
 
-def uniq(lst):
+T = TypeVar('T')
+BytesStr = TypeVar('BytesStr', str, bytes)
+PathSpec = Union['PathLike[BytesStr]', BytesStr]
+AnyPathSpec = Union[bytes, str, 'PathLike[bytes]', 'PathLike[str]']
+try:
+    from _typeshed import SupportsKeysAndGetItem
+    DSI = Union[SupportsKeysAndGetItem[BytesStr, BytesStr], Iterable[Tuple[BytesStr, BytesStr]]]
+except:
+    DSI = Union[Mapping[BytesStr, BytesStr], Iterable[Tuple[BytesStr, BytesStr]]]  # type: ignore[misc]
+
+def path_is_bytes(p: AnyPathSpec) -> 'TypeIs[Union[PathLike[bytes], bytes]]':
+    return isinstance(p, bytes) or (isinstance(p, PathLike) and isinstance(os.fspath(p), bytes))
+
+def path_join_str(p: PathSpec[BytesStr], f: str) -> BytesStr:
+    return os.path.join(p, f.encode() if path_is_bytes(p) else f)
+
+def path_to_str(p: Optional[AnyPathSpec]) -> Optional[str]:
+    a = os.fspath(p) if isinstance(p, PathLike) else p
+    return a.decode(errors='replace') if isinstance(a, bytes) else a
+
+def uniq(lst: Sequence[T]) -> Sequence[T]:
     # fairly slow but does not require any special property of elements nor ordered dictionaries
     return [x for i, x in enumerate(lst) if i == lst.index(x)]
 
-def init_repo(tmpdirname, repo, branch):
+def init_repo(tmpdirname: str, repo: str, branch: str) -> str:
     subprocess.check_call(['git', 'init', '-q', '--object-format=sha256', '-b', branch, repo], cwd=tmpdirname)
     return os.path.join(tmpdirname, repo)
 
-def get_source_timestamp(directory):
+def get_source_timestamp(directory: str) -> str:
     with open(os.path.join(directory, 'source-timestamp'), 'r') as fd:
         source_timestamp = fd.read().splitlines()
     return '\n'.join(source_timestamp[1:] + [source_timestamp[0]])
 
-def list_files(directory):
+def list_files(directory: PathSpec[BytesStr]) -> Sequence[BytesStr]:
+    directory = os.fspath(directory)
     if len(directory) > 1:
-        directory = directory.rstrip('/')
+        directory = directory.rstrip(b'/' if isinstance(directory, bytes) else '/')
     result = []
     for root, _, filenames in os.walk(directory):
         for f in filenames:
             result.append(os.path.join(root, f)[len(directory)+1:])
     return sorted(result)
 
-def list_specs(directory):
-    ext = '.spec'
+def list_specs(directory: PathSpec[BytesStr]) -> Sequence[BytesStr]:
+    ext = b'.spec' if path_is_bytes(directory) else '.spec'
     return [f[0:-len(ext)] for f in list_files(directory) if f.endswith(ext)]
 
-def read_source_timestamp(directory):
-    file = os.path.join(directory, 'source-timestamp')
+def read_source_timestamp(directory: PathSpec[BytesStr]) -> Mapping[str, str]:
+    file = path_join_str(directory, 'source-timestamp')
     cp = configparser.ConfigParser(delimiters=(':'), interpolation=None)
     with open(file, 'r') as fd:
         cp.read_string('[section]\nDate: ' + fd.read())
     config = cp['section']
     return config
 
-class SrcVersion:
+class SrcVersion(Generic[BytesStr]):
     """Class, defining a source code version, allows parsing from string, updating single values
     and returns the resulting version as string repr"""
-    def __init__(self, version_str):
-        self.version = '0'
-        self.patchlevel = '0'
-        self.sublevel = '0'
-        self.extraversion = ''
+    def __init__(self, version_str: BytesStr):
+        self.is_bytes = isinstance(version_str, bytes)
+        self.version: BytesStr = cast(BytesStr, b'0' if self.is_bytes else '0')
+        self.patchlevel: BytesStr = cast(BytesStr, b'0' if self.is_bytes else '0')
+        self.sublevel: BytesStr = cast(BytesStr, b'0' if self.is_bytes else '0')
+        self.extraversion: BytesStr = cast(BytesStr, b'' if self.is_bytes else '')
         self._partlist = ('version', 'patchlevel', 'sublevel', 'extraversion')
-        pattern = re.compile(r'''
+        re_str = r'''
             ^                           # Start of line
             (?P<version>\d+)            # Required: version number
             \.                          # Required: version dot
@@ -98,83 +141,124 @@ class SrcVersion:
             (?:                         # Start of non-capturing group
                 \.(?P<sublevel>\d+)     # Optional: sublevel number
             )?                          # End of group
-            (?P<extraversion>.*)        # Optional: extra version
+            (?P<extraversion>-.*)?      # Optional: extra version
             $                           # End of line
-        ''', re.VERBOSE)
-
-        match = re.match(pattern, version_str)
+        '''
+        match = re.match(re.compile(cast(BytesStr, re_str.encode() if self.is_bytes else re_str), re.VERBOSE),
+                         version_str)
         if not match:
-            raise ValueError('Invalid version str: "{}". Expecting X[.Y][.Z][-extra]'.format(version_str))
+            raise ValueError('Invalid version str: {!r}. Expecting X[.Y][.Z][-extra]'.format(version_str))
         for part in self._partlist:
-            value = match.group(part)
+            value: BytesStr = match.group(part)
             if value is not None:
                 self.update(part, value)
 
-    def update(self, part, value):
+    def update(self, part:str, value:BytesStr) -> None:
         """Update a specific version component to a new value"""
         if part in self._partlist:
             setattr(self, part, value)
 
-    def __str__(self):
-        return '{version}.{patchlevel}.{sublevel}{extraversion}'.format(**self.__dict__)
+    def format(self) -> BytesStr:
+        return cast(BytesStr,
+                    (b'%(version)b.%(patchlevel)b.%(sublevel)b%(extraversion)b' if self.is_bytes else
+                     '%(version)s.%(patchlevel)s.%(sublevel)s%(extraversion)s'
+               )) % CaseInsensitiveDict(**self.__dict__)
 
-    def __iter__(self):
+    def __str__(self) -> str:
+        # here mypy complains about redundant cast but complains about wrong method without a cast
+        return cast(bytes, self.format()).decode() if self.is_bytes else cast(str, self.format())  # type: ignore[redundant-cast]
+
+    def __iter__(self) -> Iterator[Tuple[str, BytesStr]]:
         for index, item in self.__dict__.items():
             if index in self._partlist:
                 yield index, item
 
-class CaseInsensitiveDict(dict):
-    def __init__(self, *args, **kwargs):
+class IteratorBytesAsStr(Iterator[str]):
+    def __init__(self, it: Iterator[bytes]):
+        self.it = it
+
+    def __iter__(self) -> Iterator[str]:
+        return self
+
+    def __next__(self) -> str:
+        return self.it.__next__().decode()
+
+class IterableBytesAsStr(Iterable[str]):
+    def __init__(self, it: Iterable[bytes]):
+        self.it = it
+
+    def __iter__(self) -> Iterator[str]:
+        return IteratorBytesAsStr(self.it.__iter__())
+
+
+# The inheritance from dict does not work all that well
+class CaseInsensitiveDict(Dict[Union[bytes, str], bytes]):
+    def ein(self, thing: Union[bytes, str]) -> bytes:
+        return thing.encode() if isinstance(thing, str) else thing
+
+    def __init__(self, *args: DSI[BytesStr], **kwargs: BytesStr):
         self.update(*args, **kwargs)
 
-    def __getitem__(self, key):
-        return super().__getitem__(key.casefold())
+    def __getitem__(self, key: BytesStr) -> BytesStr:  # type: ignore[override]
+        res = super().__getitem__(self.ein(key).lower())
+        return res.decode() if isinstance(key, str) else res
 
-    def __setitem__(self, key, value):
-        return super().__setitem__(key.casefold(), value)
+    def __setitem__(self, key: BytesStr, value: BytesStr) -> None:  # type: ignore[override]
+        return super().__setitem__(self.ein(key).lower(), self.ein(value))
 
-    def __contains__(self, key):
-        return super().__contains__(key.casefold())
+    def __contains__(self, key: Any) -> bool:
+        return (isinstance(key, str) or isinstance(key, bytes)) and super().__contains__(self.ein(key).lower())
 
-    def get(self, key, default=None):
-        return super().get(key.casefold(), default)
+    def _in_self(self, key: Any) -> bool:
+        return key in self
 
-    def update(self, *args, **kwargs):
-        for k, v in dict(*args, **kwargs).items():
+    # https://github.com/python/mypy/issues/3737
+    def get(self, key: BytesStr, default: T = None) -> Union[BytesStr, T]:  # type: ignore[assignment,override]
+        if self.__contains__(key):
+            return self[key]
+        else:
+            return default
+
+    def update(self, *args: DSI[BytesStr], **kwargs: BytesStr) -> None:  # type: ignore[override]
+        for k, v in cast(Dict[BytesStr, BytesStr], dict(*args, **kwargs)).items():
             self[k] = v
 
-    def getboolean(self, key):
-        if not key.casefold() in self:
+    # https://github.com/python/mypy/issues/3737
+    def keys(self, t: 'TypeForm[BytesStr]' = bytes) -> Iterable[BytesStr]:  # type: ignore[assignment,override]
+        return cast(Iterable[BytesStr], super().keys() if t is bytes else
+                    IterableBytesAsStr(cast(Iterable[bytes], super().keys())))
+
+    def getboolean(self, key: BytesStr) -> bool:
+        k = self.ein(key)
+        value = self.get(k)
+        if value is None:
             return False
-        value = self.get(key)
         if value.isdigit():
             if int(value) == 0:
                 return False
             return True
-        if value.casefold() in ['y', 'yes', 't', 'true']:
+        if value.lower() in [b'y', b'yes', b't', b'true']:
             return True
-        if value.casefold() in ['n', 'no', 'f', 'false']:
+        if value.lower() in [b'n', b'no', b'f', b'false']:
             return False
-        raise ValueError('Do not know how to interpret "%s" as boolean' % (value,))
+        raise ValueError('Do not know how to interpret "%r" as boolean' % (value,))
 
-    def getversion(self, key):
+    def getversion(self, key: BytesStr) -> SrcVersion[BytesStr]:
         return SrcVersion(self.get(key))
 
-
-def read_config_sh(package_tar_up_dir):
+def read_config_sh(package_tar_up_dir: PathSpec[BytesStr]) -> CaseInsensitiveDict:
     """Parse config.sh file and return a dict with key value pairs"""
-    config_sh = os.path.join(package_tar_up_dir, 'config.sh')
+    config_sh = path_join_str(package_tar_up_dir, 'config.sh')
     with open(config_sh, 'rb') as f:
         data = f.read()
     return read_config_sh_data(data, config_sh)
 
-
-def read_config_sh_data(data, filename=None):
+def read_config_sh_data(data: Union[bytes, str], filename: Optional[AnyPathSpec] = None) -> CaseInsensitiveDict:
     config = CaseInsensitiveDict()
     lnnr = 0
-    if isinstance(data, bytes):
-        data = data.decode(errors='replace')
-    for line in data.splitlines():
+    # shlex only works with strings
+    decoded_data = data.decode(errors='replace') if isinstance(data, bytes) else data
+    for line in decoded_data.splitlines():
         lnnr += 1
         line = line.strip()
         if not line or line.startswith('#'):
@@ -188,11 +272,11 @@ def read_config_sh_data(data, filename=None):
             value = parsed_tokens[0] if parsed_tokens else ""
             config[key] = value
         else:
-            raise ValueError('line {} malformed in {}: "{}"'.format(lnnr, filename, line))
+            raise ValueError('line {} malformed in {}: "{}"'.format(lnnr, path_to_str(filename), line))
 
     return config
 
-def get_kernel_project_package(package_tar_up_dir):
+def get_kernel_project_package(package_tar_up_dir: PathSpec[BytesStr]) -> Tuple[str, str]:
     rpm_config = read_config_sh(package_tar_up_dir)
     if 'ibs_project' in rpm_config:
         project = rpm_config.get('ibs_project')
@@ -201,17 +285,17 @@ def get_kernel_project_package(package_tar_up_dir):
     if 'variant' in rpm_config:
         return (project, 'kernel-source' + rpm_config.get('variant'))
     # kgraft patches have only one spec file, use file list
-    lst = list_specs(package_tar_up_dir)
+    lst: Sequence[BytesStr] = list_specs(package_tar_up_dir)
     assert len(lst) == 1
-    specname = lst[0]
+    specname = lst[0].decode() if path_is_bytes(package_tar_up_dir) else lst[0]
     assert '/' not in specname
     return (project, specname)
 
-def get_kernel_projects(package_tar_up_dir):
+def get_kernel_projects(package_tar_up_dir: PathSpec[BytesStr]) -> Mapping[str, Mapping[str, str]]:
     rpm_config = read_config_sh(package_tar_up_dir)
-    ibs_projects = {}
-    obs_projects = {}
-    for var in sorted(list(rpm_config.keys())):
+    ibs_projects: Dict[str, str] = {}
+    obs_projects: Dict[str, str] = {}
+    for var in sorted(rpm_config.keys(str)):
         suffix = var[len('ibs_project_'):].upper()
         if var.startswith('ibs_project'):
             ibs_projects[suffix] = rpm_config[var]
@@ -234,14 +318,15 @@ def get_kernel_projects(package_tar_up_dir):
 # Multiple ExclusiveArgs tags may exist because of repository conditionals.
 # Dummy architectures like do_not_build or noarch are not provided by
 # repositories and do not affect the repository selection.
-def get_package_archs(package_tar_up_dir, limit_packages=None):
-    ext = '.spec'
-    tag = 'ExclusiveArch:'.lower()
-    limit_packages = limit_packages if limit_packages else []
+def get_package_archs(package_tar_up_dir: PathSpec[BytesStr], limit_packages: Optional[Sequence[BytesStr]] = None) -> Iterable[str]:
+    ext: BytesStr = b'.spec' if path_is_bytes(package_tar_up_dir) else '.spec'
+    prefix: BytesStr = b'kernel-' if path_is_bytes(package_tar_up_dir) else 'kernel-'
+    limit_packages = limit_packages if limit_packages is not None else []
     limit_packages = [ spec if spec.endswith(ext) else spec + ext for spec in limit_packages ]
-    limit_packages = limit_packages + [ 'kernel-' + spec for spec in limit_packages ] # limit-packages fuzzing, this may need to go to caller
+    limit_packages = limit_packages + [ prefix + spec for spec in limit_packages ] # limit-packages fuzzing, this may need to go to caller
     lst = list_files(package_tar_up_dir)
     lst = [f for f in lst if f.endswith(ext)]
+    tag = 'ExclusiveArch:'.lower()
     archs = []
     for spec in lst:
         if limit_packages and spec not in limit_packages:
@@ -261,7 +346,7 @@ def get_package_archs(package_tar_up_dir, limit_packages=None):
 
 # here starts the new compute-PATCHVERSION.py implementation
 
-def parse_series_conf(patchdir, series_conf):
+def parse_series_conf(patchdir: PathSpec[BytesStr], series_conf: AnyPathSpec) -> Sequence[BytesStr]:
     """Parse the series.conf file, taking guards into account, and return a list of patch files"""
     # Use grep to extract patch file names from series.conf.
     # In a plain quilt series file the non-whitespace thing at the start of a line that is not a comment is
@@ -272,7 +357,7 @@ def parse_series_conf(patchdir, series_conf):
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     patches, errors = pipe.communicate()
     if pipe.returncode == 2:
-        raise RuntimeError('%s\n%s' % (pipe.args, errors))
+        raise RuntimeError('%r\n%r' % (pipe.args, errors))
     # The resulting patch filenames can be prefixed with whitespace.
     # However, they are fed to xargs which splits on whitespace conveniently stripping the leading whitespace
     # from the patch filenames. This alleviates the need to ever touch the buffer from python
@@ -280,16 +365,22 @@ def parse_series_conf(patchdir, series_conf):
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=patchdir)
     output, errors = pipe.communicate(input=patches)
     if errors:  # The return value from xargs grep is fairly meaningless but stderr should be empty
-        raise RuntimeError('%s\n%s' % (pipe.args, errors))
-    patches = [p.decode() for p in output.splitlines()]
+        raise RuntimeError('%r\n%r' % (pipe.args, errors))
 
-    return patches
+    # while path_is_bytes is a type guard the saved result is_bytes no longer is which requires the cast below
+    is_bytes = path_is_bytes(patchdir)
+    patchlist: Sequence[BytesStr] = [cast(BytesStr, p if is_bytes else p.decode()) for p in output.splitlines()]
+    return patchlist
 
-def parse_makefiles(diff_text):
+class VarChange(NamedTuple):
+    variable: str
+    value: bytes
+
+def parse_makefiles(diff_text: bytes) -> Iterable[VarChange]:
     """Locate changes to the toplevel Makefile in a unified diff file
     return applied changesets to the linux kernel version variables"""
     # match top level Makefile
-    makefile_target = re.compile(r'''
+    makefile_target = re.compile(rb'''
         ^                   # Anchor a start of line
         (---|\+\+\+)        # Match either +++ or ---
         \s+                 # Skip blinks
@@ -297,7 +388,7 @@ def parse_makefiles(diff_text):
         ( |\t|$)            # May end in a blank, tab or end of line
     ''', re.VERBOSE)
     # match variable change pattern
-    var_pattern = re.compile(r'''
+    var_pattern = re.compile(rb'''
         ^                   # Anchor at start of line
         \+                  # Required: we care about additions ('+') only
         \s*                 # Skip optional blanks
@@ -310,50 +401,52 @@ def parse_makefiles(diff_text):
     changes = []
 
     for line in diff_text.splitlines():
-        if line.startswith(('--- ', '+++ ')):
+        if line.startswith((b'--- ', b'+++ ')):
             in_makefile = bool(makefile_target.match(line))
 
         if not in_makefile:
             continue
 
-        if line.startswith((' ', '@@')):
+        if line.startswith((b' ', b'@@')):
             continue
 
         # extract version variable changes
         match = var_pattern.match(line)
         if match:
             changes.append(
-                {
+                VarChange(
                     # which variable (and avoid shouting loudly)
-                    'variable': match.group('key').lower(),
+                    variable = match.group('key').lower().decode(),
                     # added (new) or removed (old) value
-                    'value': match.group('value').strip(),
-                }
+                    value = match.group('value').strip(),
+                )
             )
 
     return changes
 
-def compute_patchversion(bindir, rpmdir, patchdir):
+ABytesStr = TypeVar('ABytesStr', str, bytes)
+BBytesStr = TypeVar('BBytesStr', str, bytes)
+
+def compute_patchversion(bindir: PathSpec[ABytesStr], rpmdir: PathSpec[BBytesStr], patchdir: PathSpec[BytesStr]) -> SrcVersion[bytes]:
     """Compute patchversion from config.sh, series.conf and patch files"""
-    patchdir = str(patchdir)
     if not os.path.isdir(patchdir):
-        raise FileNotFoundError('patch directory {} not found'.format(patchdir))
+        raise FileNotFoundError('patch directory {} not found'.format(path_to_str(patchdir)))
 
     # fetch key, value pairs from config.sh
-    config = read_config_sh(str(bindir))
+    config = read_config_sh(bindir)
 
     # determine kernel base source code version
-    src_version = config.getversion('srcversion')
+    src_version = config.getversion(b'srcversion')
 
     # fetch patch files from series.conf
-    series_conf = os.path.join(str(rpmdir), 'series.conf')
-    patches = parse_series_conf(patchdir, series_conf)
+    series_conf = path_join_str(rpmdir, 'series.conf')
+    patches: Sequence[BytesStr] = parse_series_conf(patchdir, series_conf)
 
     # collect top level Makefile changesets from patch files
     changes = []
     for patch in patches:
         patch = os.path.join(patchdir, patch)
-        with open(patch, 'r') as f:
+        with open(patch, 'rb') as f:
             patch_data = f.read()
             changeset = parse_makefiles(patch_data)
             if changeset:
@@ -362,7 +455,7 @@ def compute_patchversion(bindir, rpmdir, patchdir):
     # iterate over all changesets, and apply them
     for changeset in changes:
         for ch in changeset:
-            src_version.update(ch['variable'], ch['value'])
+            src_version.update(ch.variable, ch.value)
 
     return src_version
 
@@ -389,13 +482,13 @@ if __name__ == "__main__":
         rpmdir = '.'
         patchdir = '.'
 
-    def stdout(*msg):
+    def stdout(*msg: str) -> None:
         print(*msg, file = sys.stdout, flush = True)
 
-    def stderr(*msg):
+    def stderr(*msg: str) -> None:
         print(*msg, file = sys.stderr, flush = True)
 
-    def exit(ret = 0, msg = None, usage = False):
+    def exit(ret: int = 0, msg: Optional[Any] = None, usage: bool = False) -> NoReturn:
         """Terminate process with optional message and usage"""
         if msg:
             stderr('{}: {}'.format(gpar.appname, msg))
@@ -403,7 +496,7 @@ if __name__ == "__main__":
             stderr(__doc__.format(**gpar.__dict__))
         sys.exit(ret)
 
-    def main(argv = None):
+    def main(argv: Optional[Sequence[str]] = None) -> int:
         """Command line interface and console script entry point."""
         if argv is None:
             argv = sys.argv[1:]

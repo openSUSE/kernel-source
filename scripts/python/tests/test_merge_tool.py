@@ -10,7 +10,7 @@ import shutil
 import sys
 import os
 
-import tests.support  # before git_sort
+import tests.git_sort_support as tests_support  # before git_sort
 from kutil import pygit2_wrapper as pygit2
 from git_sort import series_conf
 from git_sort import git_sort
@@ -104,15 +104,15 @@ class TestMergeTool(unittest.TestCase):
         names = {}
 
         # local branch
-        names["mainline 0"] = tests.support.format_patch(
+        names["mainline 0"] = tests_support.format_patch(
             self.repo.get(self.commits["mainline 0"]), mainline="v0",
             directory=self.patch_dir)
-        names["mainline 1"] = tests.support.format_patch(
+        names["mainline 1"] = tests_support.format_patch(
             self.repo.get(self.commits["mainline 1"]),
             directory=self.patch_dir)
 
         (self.ks_dir / 'series.conf').write_text(
-            tests.support.format_series((
+            tests_support.format_series((
                 (None, (
                     names["mainline 0"],
                 )),
@@ -126,12 +126,12 @@ class TestMergeTool(unittest.TestCase):
         subprocess.check_call(("git", "commit", "-m", "mainline 0",),
                               cwd=self.ks_dir, env=self.env, stdout=subprocess.DEVNULL)
 
-        names["mainline 2"] = tests.support.format_patch(
+        names["mainline 2"] = tests_support.format_patch(
             self.repo.get(self.commits["mainline 2"]), mainline="v0",
             directory=self.patch_dir)
 
         (self.ks_dir / 'series.conf').write_text(
-            tests.support.format_series((
+            tests_support.format_series((
                 (None, (
                     names["mainline 0"],
                     names["mainline 2"],
@@ -149,12 +149,12 @@ class TestMergeTool(unittest.TestCase):
         # remote branch
         subprocess.check_call(("git", "checkout", "-q", "-b", "other",
                                "HEAD^",), cwd=self.ks_dir, env=self.env)
-        names["mainline 1"] = tests.support.format_patch(
+        names["mainline 1"] = tests_support.format_patch(
             self.repo.get(self.commits["mainline 1"]), mainline="v0",
             directory=self.patch_dir)
 
         (self.ks_dir / 'series.conf').write_text(
-            tests.support.format_series((
+            tests_support.format_series((
                 (None, (
                     names["mainline 0"],
                     names["mainline 1"],
@@ -186,7 +186,7 @@ class TestMergeTool(unittest.TestCase):
             "1 commits changed section from base to remote.",
             retval.decode().splitlines()[-1].strip())
         self.assertEqual(
-                tests.support.format_series((
+                tests_support.format_series((
                     (None, (
                         names["mainline 0"],
                         names["mainline 1"],
@@ -198,7 +198,7 @@ class TestMergeTool(unittest.TestCase):
                                           "series.conf",), cwd=self.ks_dir, env=self.env)
         self.assertEqual(retval.decode().strip(), "M  series.conf")
 
-    @unittest.skipIf(sys.version_info.major == 3 and sys.version_info.minor < 6, "python before 3.6 not supported, pygit2 features")
+    @unittest.skipIf(sys.version_info < (3, 6), "python before 3.6 not supported, pygit2 features")
     def test_moved_driver(self):
         # configure series_merge_tool as a merge driver instead of a
         # mergetool, mirroring scripts/extra-gitconfig and
@@ -228,7 +228,7 @@ class TestMergeTool(unittest.TestCase):
             "1 commits changed section from base to remote.",
             [line.strip() for line in stdout.decode().splitlines()])
         self.assertEqual(
-                tests.support.format_series((
+                tests_support.format_series((
                     (None, (
                         names["mainline 0"],
                         names["mainline 1"],

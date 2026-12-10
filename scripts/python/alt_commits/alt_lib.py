@@ -1,5 +1,3 @@
-#!/usr/bin/python3
-
 import fcntl
 import os
 import sqlite3
