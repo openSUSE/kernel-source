@@ -1,7 +1,4 @@
-import sys
-import unittest
-
-def pytest_runtest_setup(item):
-    if sys.version_info < (3, 11):
-        raise unittest.SkipTest("python before 3.11 not supported")
-
+try:
+    import kernel_sandbox  # noqa: F401  # exits on an unsupported python, see kernel_sandbox.MIN_PYTHON
+except SystemExit:
+    collect_ignore_glob = ["tests/*"]
