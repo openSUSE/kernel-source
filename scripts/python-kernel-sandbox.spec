@@ -31,12 +31,14 @@ BuildRequires:  %{python_module PyYAML}
 # certifi is needed by pygit2
 BuildRequires:  %{python_module certifi}
 BuildRequires:  %{python_module flit-core >= 3.11}
+BuildRequires:  %{python_module kutil}
 BuildRequires:  %{python_module pip}
 BuildRequires:  %{python_module pygit2}
 BuildRequires:  %{python_module pytest}
 BuildRequires:  fdupes
 BuildRequires:  python-rpm-macros
 Requires:       python-PyYAML
+Requires:       python-kutil
 # certifi is needed by pygit2
 Requires:       python-certifi
 Requires:       python-pygit2
@@ -66,7 +68,7 @@ version = '%{version}'
 license = '%license'
 readme = 'README-execute.md'
 authors = [{name = 'SUSE Kernel maintainers', email = 'kernel@suse.de'}]
-requires-python = '>=3.6'
+requires-python = '>=3.11'
 
 [project.urls]
 source = 'https://github.com/openSUSE/kernel-source/tree/scripts/scripts'
