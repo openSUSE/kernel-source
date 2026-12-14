@@ -78,6 +78,18 @@ class PipelineError(KernelSandboxError):
     pass
 
 
+def resolve_script(workspace, name):
+    """
+    Return ./scripts/<name>, or ./scripts/<name>.sh on branches that predate the rename.
+    The unsuffixed name is priortised: on newer branches <name>.sh is only a symlink to a deprecation stub.
+    """
+    for candidate in (name, f"{name}.sh"):
+        # os.access() follows symlinks, so a dangling link or a non-executable file is skipped
+        if os.access(Path(workspace) / "scripts" / candidate, os.X_OK):
+            return f"./scripts/{candidate}"
+    raise PipelineError(f"Neither scripts/{name} nor scripts/{name}.sh is executable in workspace {workspace}")
+
+
 class BuildEngine:
     """Handles the containerized or host-level kernel compilation orchestration phase."""
     def execute(self, ctx):
@@ -110,7 +122,6 @@ class BuildEngine:
     def _execute_fast(self, ctx):
         artifacts_dir = ctx.artifacts_dir
         fast_kernel_cache = artifacts_dir / ctx.kernel_image_name
-        initrd_cache = artifacts_dir / "initrd_custom.gz"
 
         config_path = Path(ctx.workspace) / "config" / ctx.arch / ctx.config_flavor
         if not config_path.exists():
@@ -165,14 +176,22 @@ class BuildEngine:
             logger.info(f"Container runtime: {runtime}")
             logger.info(f"Container image: {ctx.container_image}")
 
-            seq_cmd = [
-                "./scripts/sequence-patch", "-d", f"kernel-sandbox-sp-{ctx.commit_hash[:7]}-{ctx.arch}-{ctx.config_flavor}",
-                f"--config={ctx.arch}-{ctx.config_flavor}", "--rapid"]
-            logger.info("[BUILD] Running sequence-patch on host, cmd: " + get_printable_cmd(seq_cmd))
-            try:
-                subprocess.run(seq_cmd, check=True, cwd=ctx.workspace)
-            except subprocess.CalledProcessError as e:
-                raise PipelineError(f"sequence-patch failed with exit code {e.returncode}")
+            sequence_patch = resolve_script(ctx.workspace, "sequence-patch")
+            sp_name = Path(sequence_patch).name
+            apply_opts = ("--rapid", "--fast")
+            for apply_opt in apply_opts:
+                seq_cmd = [
+                    sequence_patch, "-d", f"kernel-sandbox-sp-{ctx.commit_hash[:7]}-{ctx.arch}-{ctx.config_flavor}",
+                    f"--config={ctx.arch}-{ctx.config_flavor}", apply_opt]
+                logger.info(f"[BUILD] Running {sp_name} on host, cmd: " + get_printable_cmd(seq_cmd))
+                try:
+                    subprocess.run(seq_cmd, check=True, cwd=ctx.workspace)
+                    break
+                except subprocess.CalledProcessError as e:
+                    if apply_opt == apply_opts[-1]:
+                        raise PipelineError(f"{sp_name} failed with exit code {e.returncode}")
+                    logger.warning(
+                        f"{sp_name} {apply_opt} failed with exit code {e.returncode}, retrying with {apply_opts[-1]}")
 
             # workspace / f"kernel-sandbox-sp-{commit_hash[:7]}-{arch}-{config_flavor}" / "current"
             # can be safely assumed after a sequence-patch
@@ -326,8 +345,10 @@ class BuildEngine:
             ]
         )
 
-        tar_up_cmd = ["./scripts/tar-up", "--git", "-d", "kernel-source"]
-        logger.info("[BUILD] Running tar-up on host, cmd: " + get_printable_cmd(tar_up_cmd))
+        tar_up = resolve_script(ctx.workspace, "tar-up")
+        # --git only exists in the unsuffixed tar-up, the older tar-up.sh rejects it as an unknown option
+        tar_up_cmd = [tar_up, *([] if tar_up.endswith(".sh") else ["--git"]), "-d", "kernel-source"]
+        logger.info(f"[BUILD] Running {Path(tar_up).name} on host, cmd: " + get_printable_cmd(tar_up_cmd))
         try:
             subprocess.run(tar_up_cmd, check=True, cwd=ctx.workspace)
             # FIXME: it is nice to use ./scripts/osc_wrapper, but it is not working for all arches,

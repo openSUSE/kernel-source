@@ -109,6 +109,14 @@ class TestKernelRepository(unittest.TestCase):
         self.assertNotIn("The version of the main tarball to use", config_vars)
         self.assertNotIn("variant of the kernel-source package", config_vars)
 
+    def test_parse_config_sh_is_case_insensitive(self):
+        config_vars = self.repo.parse_config_sh("master")
+        self.assertEqual(config_vars["srcversion"], "6.12")
+        self.assertIn("obs_project", config_vars)
+
+    def test_parse_config_sh_missing_file_returns_empty(self):
+        self.assertEqual(self.repo.parse_config_sh("non_existent_tag_or_branch"), {})
+
     def test_create_and_cleanup_worktree(self):
         cache_root = Path(self.tmp_dir) / "cache"
         workspace_dir = self.repo.create_worktree("master", cache_root)

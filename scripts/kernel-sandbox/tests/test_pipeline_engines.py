@@ -69,6 +69,34 @@ def _write_script(path, body, shebang="#!/bin/sh"):
     return path
 
 
+class TestResolveScript(unittest.TestCase):
+    """older kernel-source branches ship scripts/<name>.sh, newer ones scripts/<name> (+ a .sh symlink to a stub)"""
+
+    def setUp(self):
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.workspace = Path(self.tmp_dir.name)
+        (self.workspace / "scripts").mkdir()
+
+    def tearDown(self):
+        self.tmp_dir.cleanup()
+
+    def test_unsuffixed_name_wins_over_deprecated_symlink(self):
+        _write_script(self.workspace / "scripts" / "deprecated-shell", "exit 1")
+        _write_script(self.workspace / "scripts" / "tar-up", "exit 0")
+        (self.workspace / "scripts" / "tar-up.sh").symlink_to("deprecated-shell")
+        self.assertEqual("./scripts/tar-up", pipeline_engines.resolve_script(self.workspace, "tar-up"))
+
+    def test_falls_back_to_sh_suffix(self):
+        _write_script(self.workspace / "scripts" / "sequence-patch.sh", "exit 0")
+        self.assertEqual("./scripts/sequence-patch.sh", pipeline_engines.resolve_script(self.workspace, "sequence-patch"))
+
+    def test_dangling_and_non_executable_candidates_are_skipped(self):
+        (self.workspace / "scripts" / "tar-up").symlink_to("does-not-exist")
+        (self.workspace / "scripts" / "tar-up.sh").write_text("#!/bin/sh\n")  # not executable
+        with self.assertRaisesRegex(PipelineError, r"^Neither scripts/tar-up nor scripts/tar-up\.sh is executable"):
+            pipeline_engines.resolve_script(self.workspace, "tar-up")
+
+
 class MockContainerEngine:
     """Helper for ContainerEngine that records execute_command() calls, pull_calls"""
     last_instance = None
@@ -191,6 +219,38 @@ class TestBuildEngineExecuteFast(unittest.TestCase):
         with self.assertRaises(PipelineError) as ctx_err:
             BuildEngine()._execute_fast(ctx)
         self.assertEqual("sequence-patch failed with exit code 3", str(ctx_err.exception))
+
+    def test_sequence_patch_falls_back_to_fast_when_rapid_fails(self):
+        ctx = self._ctx()
+        self._write_config(ctx)
+        sp_dir = self.workspace / f"kernel-sandbox-sp-{ctx.commit_hash[:7]}-{ctx.arch}-{ctx.config_flavor}" / "current"
+        args_log = self.workspace / "sp-args"
+        _write_script(  # like SLE11-SP2's sequence-patch.sh: getopt rejects --rapid
+            self.workspace / "scripts" / "sequence-patch.sh",
+            f"echo \"$@\" >> '{args_log}'\n"
+            "case \" $* \" in *' --rapid '*) exit 1;; esac\n"
+            f"mkdir -p '{sp_dir}'\ntouch '{sp_dir}/.config'")
+        built_kernel = sp_dir / "arch" / ctx.boot_arch / "boot" / ctx.build_image_name
+        built_kernel.parent.mkdir(parents=True)
+        built_kernel.write_text("mock-bzImage-bytes")
+
+        with self.assertLogs("kernel_sandbox", level="WARNING") as log_ctx:
+            BuildEngine()._execute_fast(ctx)
+
+        base = "-d kernel-sandbox-sp-abc1234-x86_64-default --config=x86_64-default"
+        self.assertEqual([f"{base} --rapid", f"{base} --fast"], args_log.read_text().splitlines())
+        self.assertTrue(any("--rapid failed with exit code 1, retrying with --fast" in msg for msg in log_ctx.output))
+        self.assertTrue((ctx.artifacts_dir / ctx.kernel_image_name).exists())
+
+    def test_sequence_patch_failing_with_rapid_and_fast_raises(self):
+        ctx = self._ctx()
+        self._write_config(ctx)
+        args_log = self.workspace / "sp-args"
+        _write_script(self.workspace / "scripts" / "sequence-patch", f"echo \"$@\" >> '{args_log}'\nexit 3")
+
+        with self.assertRaisesRegex(PipelineError, r"^sequence-patch failed with exit code 3$"):
+            BuildEngine()._execute_fast(ctx)
+        self.assertEqual(["--rapid", "--fast"], [line.split()[-1] for line in args_log.read_text().splitlines()])
 
     def test_missing_config_after_sequence_patch_raises(self):
         ctx = self._ctx()
@@ -556,6 +616,16 @@ class TestRunOscBuild(unittest.TestCase):
         with self.assertRaises(PipelineError) as ctx_err:
             BuildEngine()._run_osc_build(ctx, "-marker")
         self.assertEqual("Host RPM build failed with exit code 5", str(ctx_err.exception))
+
+    def test_tar_up_sh_fallback_omits_unsupported_git_option(self):
+        ctx = self._ctx(obs_project="openSUSE:Factory", ibs_project="SUSE:SLFO:Main")
+        self._mock_ibs_reachable(False)
+        args_file = self.workspace / "tar-up-args"
+        _write_script(self.workspace / "scripts" / "tar-up.sh", f"echo \"$@\" > '{args_file}'\nexit 5")
+
+        with self.assertRaises(PipelineError):
+            BuildEngine()._run_osc_build(ctx, "-marker")
+        self.assertEqual("-d kernel-source", args_file.read_text().strip())
 
     def test_ibs_reachable_but_not_configured_falls_back_to_obs(self):
         ctx = self._ctx(ibs_project=None, obs_project="openSUSE:Factory")

@@ -2,6 +2,7 @@ import platform
 import pygit2
 import tempfile
 import unittest
+from unittest.mock import patch
 import yaml
 from pathlib import Path
 from kernel_sandbox.config_manager import DEFAULT_IBS_API_URL, DEFAULT_OBS_API_URL, ConfigManager, ConfigurationError, get_host_arch
@@ -95,15 +96,15 @@ class TestConfigManager(unittest.TestCase):
         manager = ConfigManager(Path(self.tmp_dir) / "missing.yaml", self.workspace_path)
         self.assertEqual(manager.yaml_data, {})
 
-    @unittest.skipIf(platform.machine() != 'x86_64', 'Test broken on non-x86')
     def test_workspace_optional_yaml_only_methods_still_work(self):
         """purely yaml-backed methods must work without a workspace/git repo"""
         manager = ConfigManager(yaml_path=self.yaml_path)
         self.assertIsNone(manager.repo)
         self.assertEqual(manager.parsed_vars, {})
         self.assertEqual(manager.get_arch_profile("x86_64")["boot_arch"], "x86")
-        cc, _, _ = manager.get_compiler_env("x86_64")
-        self.assertEqual(cc, "gcc")
+        with patch("kernel_sandbox.config_manager.get_host_arch", return_value="x86_64"):
+            cc, _, _ = manager.get_compiler_env("x86_64")
+            self.assertEqual(cc, "gcc")
 
     def test_workspace_optional_git_backed_methods_raise_clearly(self):
         """get_container_image()/get_kernel_path() need rpm/config.sh,
@@ -186,20 +187,37 @@ class TestConfigManager(unittest.TestCase):
                 str(ctx.exception),
             )
 
-    @unittest.skipIf(platform.machine() != 'x86_64', 'Test broken on non-x86')
     def test_get_compiler_env(self):
         TestRepoSetup(self.workspace_path, self.config_sh())
         manager = ConfigManager(self.yaml_path, self.workspace_path)
 
-        cc, cross, host_cc = manager.get_compiler_env("x86_64")
-        self.assertEqual(cc, "gcc")
-        self.assertEqual(cross, "")
-        self.assertEqual(host_cc, "gcc")
+        # Host is x86_64
+        with patch("kernel_sandbox.config_manager.get_host_arch", return_value="x86_64"):
+            # native compile on x86_64
+            cc, cross, host_cc = manager.get_compiler_env("x86_64")
+            self.assertEqual(cc, "gcc")
+            self.assertEqual(cross, "")
+            self.assertEqual(host_cc, "gcc")
 
-        cc, cross, host_cc = manager.get_compiler_env("arm64")
-        self.assertEqual(cc, "aarch64-suse-linux-gcc")
-        self.assertEqual(cross, "aarch64-suse-linux-")
-        self.assertEqual(host_cc, "gcc")
+            # cross_compile on x86_64 for arm64
+            cc, cross, host_cc = manager.get_compiler_env("arm64")
+            self.assertEqual(cc, "aarch64-suse-linux-gcc")
+            self.assertEqual(cross, "aarch64-suse-linux-")
+            self.assertEqual(host_cc, "gcc")
+
+        # Host is arm64 (aarch64)
+        with patch("kernel_sandbox.config_manager.get_host_arch", return_value="arm64"):
+            # native compile on arm64
+            cc, cross, host_cc = manager.get_compiler_env("arm64")
+            self.assertEqual(cc, "gcc")
+            self.assertEqual(cross, "")
+            self.assertEqual(host_cc, "gcc")
+
+            # cross_compile on arm64 for x86_64
+            cc, cross, host_cc = manager.get_compiler_env("x86_64")
+            self.assertEqual(cc, "x86_64-suse-linux-gcc")
+            self.assertEqual(cross, "x86_64-suse-linux-")
+            self.assertEqual(host_cc, "gcc")
 
     def test_get_compiler_env_missing_cross_compile_raises(self):
         yaml_data = dict(self.yaml_data)
