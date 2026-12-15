@@ -168,13 +168,14 @@ class TestIndex(unittest.TestCase):
 
 
     def test_empty_input(self):
-        subprocess.check_output(lib.gs_path, cwd=self.repo_dir, input="\n".encode())
+        subprocess.check_output(lib.gs_path, input="\n".encode())
 
 
 class TestIndexLinux(unittest.TestCase):
     def setUp(self):
         os.environ["XDG_CACHE_HOME"] = tempfile.mkdtemp(prefix="gs_cache")
         self.repo_dir = tempfile.mkdtemp(prefix="gs_repo")
+        os.environ["LINUX_GIT"] = self.repo_dir
         self.repo = pygit2.init_repository(self.repo_dir)
 
         author = pygit2.Signature('Alice Author', 'alice@authors.tld')
@@ -259,6 +260,7 @@ class TestCache(unittest.TestCase):
     def setUp(self):
         os.environ["XDG_CACHE_HOME"] = tempfile.mkdtemp(prefix="gs_cache")
         self.repo_dir = tempfile.mkdtemp(prefix="gs_repo")
+        os.environ["LINUX_GIT"] = self.repo_dir
         self.repo = pygit2.init_repository(self.repo_dir)
 
         author = pygit2.Signature('Alice Author', 'alice@authors.tld')
@@ -296,7 +298,7 @@ class TestCache(unittest.TestCase):
 
         input_text = "\n".join(self.commits)
 
-        output = subprocess.check_output([lib.gs_path, "-d"], cwd=self.repo_dir).decode().splitlines()
+        output = subprocess.check_output([lib.gs_path, "-d"]).decode().splitlines()
         self.assertEqual(output[-1], "Will rebuild history")
 
         # "-d" should not create a cache
@@ -308,10 +310,10 @@ class TestCache(unittest.TestCase):
         self.assertEqual(retval, 2)
 
         output_ref = subprocess.check_output(
-            lib.gs_path, cwd=self.repo_dir, input=input_text.encode()).decode()
+            lib.gs_path, input=input_text.encode()).decode()
         time1 = os.stat(cache_path).st_mtime
 
-        output = subprocess.check_output([lib.gs_path, "-d"], cwd=self.repo_dir).decode().splitlines()
+        output = subprocess.check_output([lib.gs_path, "-d"]).decode().splitlines()
         self.assertEqual(output[-1], "Will not rebuild history")
 
         # "-d" should not modify a cache
@@ -320,21 +322,21 @@ class TestCache(unittest.TestCase):
         # test that git-sort action is the same as "-d" states (no cache
         # rebuild)
         output = subprocess.check_output(
-            lib.gs_path, cwd=self.repo_dir, input=input_text.encode()).decode()
+            lib.gs_path, input=input_text.encode()).decode()
         self.assertEqual(output, output_ref)
         self.assertEqual(os.stat(cache_path).st_mtime, time1)
 
         # test version number change
         shelve.open(cache_path)["version"] = 1
-        output = subprocess.check_output([lib.gs_path, "-d"], cwd=self.repo_dir).decode().splitlines()
+        output = subprocess.check_output([lib.gs_path, "-d"]).decode().splitlines()
         self.assertEqual(output[1], "Unsupported cache version")
         self.assertEqual(output[-1], "Will rebuild history")
 
         output = subprocess.check_output(
-            lib.gs_path, cwd=self.repo_dir, input=input_text.encode()).decode()
+            lib.gs_path, input=input_text.encode()).decode()
         self.assertEqual(output, output_ref)
 
-        output = subprocess.check_output([lib.gs_path, "-d"], cwd=self.repo_dir).decode().splitlines()
+        output = subprocess.check_output([lib.gs_path, "-d"]).decode().splitlines()
         self.assertEqual(output[-1], "Will not rebuild history")
 
         # corrupt the cache structure
@@ -343,15 +345,15 @@ class TestCache(unittest.TestCase):
             "net" : ["abc", "abc", "abc"],
             "net-next" : ["abc", "abc", "abc"],
         }
-        output = subprocess.check_output([lib.gs_path, "-d"], cwd=self.repo_dir).decode().splitlines()
+        output = subprocess.check_output([lib.gs_path, "-d"]).decode().splitlines()
         self.assertEqual(output[1], "Inconsistent cache content")
         self.assertEqual(output[-1], "Will rebuild history")
 
         output = subprocess.check_output(
-            lib.gs_path, cwd=self.repo_dir, input=input_text.encode()).decode()
+            lib.gs_path, input=input_text.encode()).decode()
         self.assertEqual(output, output_ref)
 
-        output = subprocess.check_output([lib.gs_path, "-d"], cwd=self.repo_dir).decode().splitlines()
+        output = subprocess.check_output([lib.gs_path, "-d"]).decode().splitlines()
         self.assertEqual(output[-1], "Will not rebuild history")
 
 
@@ -366,20 +368,20 @@ class TestErrors(unittest.TestCase):
 
     def test_errors(self):
         try:
-            subprocess.check_output([lib.gs_path, "-d"], cwd=self.repo_dir, stderr=subprocess.STDOUT)
+            subprocess.check_output([lib.gs_path, "-d"], stderr=subprocess.STDOUT)
         except subprocess.CalledProcessError as err:
             self.assertEqual(err.returncode, 1)
             self.assertEqual(err.output.decode().strip(),
-                             "Error: Not a git repository")
+                             "Error: LINUX_GIT not a git repository")
         else:
             self.assertTrue(False)
 
         try:
-            subprocess.check_output([lib.gs_path], cwd=self.repo_dir, stderr=subprocess.STDOUT)
+            subprocess.check_output([lib.gs_path], stderr=subprocess.STDOUT)
         except subprocess.CalledProcessError as err:
             self.assertEqual(err.returncode, 1)
             self.assertEqual(err.output.decode().strip(),
-                             "Error: Not a git repository")
+                             "Error: LINUX_GIT not a git repository")
         else:
             self.assertTrue(False)
 
