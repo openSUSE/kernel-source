@@ -243,7 +243,7 @@ class TestEndToEndCherryPickPipeline(unittest.TestCase):
             )
 
         # Baseline commit
-        subprocess.check_call(["git", "init", "--quiet", "-b", "main", self.repo_dir], env=self.git_env)
+        subprocess.check_call(["git", "init", "--quiet", "-b", "master", self.repo_dir], env=self.git_env)
         code_file = os.path.join(self.repo_dir, "net.c")
         with open(code_file, "w") as f:
             f.write("int active = 0;\n")
@@ -280,7 +280,7 @@ class TestEndToEndCherryPickPipeline(unittest.TestCase):
         git_run("commit", "-m", "fs: optimize read path", extra_env=env_rank2)
         self.sha_y = self._get_rev("HEAD")
 
-        git_run("checkout", "main")
+        git_run("checkout", "master")
         git_run("merge", "--no-ff", "-m", "Merge branch-rank2", "branch-rank2")
 
         # 3. Group 3: Commit M and Commit S (Rank 3: Identical subject + author date, differing diffs)
@@ -306,7 +306,7 @@ class TestEndToEndCherryPickPipeline(unittest.TestCase):
         git_run("commit", "-m", "driver: fix race condition", extra_env=env_rank3)
         self.sha_s = self._get_rev("HEAD")
 
-        git_run("checkout", "main")
+        git_run("checkout", "master")
         git_run("merge", "-s", "ours", "-m", "Merge branch-rank3", "branch-rank3")
 
         # Run alt-scan to detect all groups
@@ -454,3 +454,36 @@ class TestEndToEndCherryPickPipeline(unittest.TestCase):
         cur.execute("SELECT group_id FROM hashes WHERE hash_value = ?", (dummy_sha,))
         self.assertIsNone(cur.fetchone())
         conn.close()
+    def test_scan_targets_master_when_head_on_another_branch(self):
+        """Validates that alt-scan scans and checkpoints master, even if HEAD is on another branch."""
+        master_tip = self._get_rev("master")
+
+        # Checkout a feature branch and add a commit
+        feature_file = os.path.join(self.repo_dir, "feature.c")
+        with open(feature_file, "w") as f:
+            f.write("int feature = 1;\n")
+        subprocess.check_call(["git", "-C", self.repo_dir, "checkout", "-b", "feature-branch"], env=self.git_env)
+        subprocess.check_call(["git", "-C", self.repo_dir, "add", "."], env=self.git_env)
+        subprocess.check_call(["git", "-C", self.repo_dir, "commit", "-m", "feature commit"], env=self.git_env)
+
+        feature_tip = self._get_rev("HEAD")
+        self.assertNotEqual(master_tip, feature_tip)
+
+        # Run alt-scan with --rebuild while HEAD is on feature-branch
+        scan_tool = ALT_COMMITS_DIR / "alt-scan"
+        res = subprocess.run(
+            [sys.executable, str(scan_tool), self.repo_dir, "--db", self.db_path, "--rebuild", "--quiet"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+        )
+        self.assertEqual(res.returncode, 0, "alt-scan failed: {0}".format(res.stderr))
+
+        # Checkpoint in database must record master tip, not feature branch tip
+        conn = sqlite3.connect(self.db_path)
+        cur = conn.cursor()
+        cur.execute("SELECT value FROM state WHERE key = 'last_commit'")
+        row = cur.fetchone()
+        conn.close()
+        self.assertIsNotNone(row)
+        self.assertEqual(row[0], master_tip)
