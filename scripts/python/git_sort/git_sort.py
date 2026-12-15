@@ -561,21 +561,13 @@ class SortIndex(object):
         self.patch_cache = {}
         self.patch_cache_dirty = set()
         self._patch_ondisk_cache = None
-        needs_rebuild = False
-        try:
-            with Cache() as cache:
-                try:
-                    history = cache["history"]
-                except CNeedsRebuild:
-                    needs_rebuild = True
-        except CNeedsRebuild:
-            needs_rebuild = True
-        except CError as err:
-            print("Error: %s" % (err,), file=sys.stderr)
-            sys.exit(1)
+        self._history = None
+        self.version_indexes = None
 
+    @functools.cached_property
+    def repo_heads(self):
         try:
-            repo_heads = get_heads(repo)
+            repo_heads = get_heads(self.repo)
         except GSError as err:
             print("Error: %s" % (err,), file=sys.stderr)
             sys.exit(1)
@@ -589,27 +581,43 @@ class SortIndex(object):
                 "section of \"scripts/git_sort/README.md\"." % (
                     mainline.rev, mainline.repo_url.url, repo.path,))
 
-        if needs_rebuild or list(history.keys()) != list(repo_heads.items()):
+        return repo_heads
+
+    @functools.cached_property
+    def history(self):
+        needs_rebuild = False
+        try:
+            with Cache() as cache:
+                try:
+                    history = cache["history"]
+                except CNeedsRebuild:
+                    needs_rebuild = True
+        except CNeedsRebuild:
+            needs_rebuild = True
+        except CError as err:
+            print("Error: %s" % (err,), file=sys.stderr)
+            sys.exit(1)
+
+        if needs_rebuild or list(history.keys()) != list(self.repo_heads.items()):
             try:
-                history = get_history(repo, repo_heads)
+                history = get_history(self.repo, self.repo_heads)
             except GSError as err:
                 print("Error: %s" % (err,), file=sys.stderr)
                 sys.exit(1)
             try:
                 with Cache(write_enable=True) as cache:
                     cache["history"] = collections.OrderedDict(
-                        [((head, repo_heads[head],), log,)
+                        [((head, self.repo_heads[head],), log,)
                          for head, log in history.items()])
             except CError as err:
                 print("Error: %s" % (err,), file=sys.stderr)
                 sys.exit(1)
-            self.history = history
         else:
             # no more need for the head sha1
-            self.history = collections.OrderedDict(
+            history = collections.OrderedDict(
                     [(key[0], log,) for key, log in history.items()])
-        self.version_indexes = None
-        self.repo_heads = repo_heads
+
+        return history
 
     def __del__(self):
         self.save()
