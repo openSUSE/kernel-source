@@ -9,6 +9,7 @@ import unittest
 import shutil
 import sys
 import os
+import re
 
 import tests.git_sort_support as tests_support  # before git_sort
 from kutil import pygit2_wrapper as pygit2
@@ -18,6 +19,8 @@ from git_sort import lib
 
 
 class TestMergeTool(unittest.TestCase):
+    MARK_LABELS = re.compile("(?<=[<=>]{7}) +.*")
+
     def setUp(self):
         self.env = os.environ.copy()
         self.env["XDG_CACHE_HOME"] = tempfile.mkdtemp(prefix="gs_cache")
@@ -64,6 +67,24 @@ class TestMergeTool(unittest.TestCase):
         self.repo.references.create("refs/remotes/origin/master",
                                     self.commits["mainline 2"])
 
+        self.commits["downstream 0"] = self.repo.create_commit(
+            "refs/heads/downstream",
+            author,
+            committer,
+            "downstream 0\n\nlog",
+            tree.write(),
+            []
+        )
+
+        self.commits["downstream 1"] = self.repo.create_commit(
+            "refs/heads/downstream",
+            author,
+            committer,
+            "downstream 1\n\nlog",
+            tree.write(),
+            [self.commits["downstream 0"]]
+        )
+
         self.repo.checkout("refs/heads/mainline")
 
         # setup stub kernel-source content
@@ -84,6 +105,7 @@ class TestMergeTool(unittest.TestCase):
 
         self.patch_dir = self.ks_dir / 'patches.suse'
         self.patch_dir.mkdir()
+        self.maxDiff = None
 
 
     def tearDown(self):
@@ -91,6 +113,79 @@ class TestMergeTool(unittest.TestCase):
         shutil.rmtree(self.env["LINUX_GIT"])
         shutil.rmtree(self.ks_dir)
 
+    def _format_patch(self, name, mainline=None):
+        return tests_support.format_patch(
+                    self.repo.get(self.commits[name]), mainline=mainline,
+                    directory=self.patch_dir)
+
+
+    def _build_out_of_sorted_scenario(self):
+        """
+        Setup "master" and "remote" branch. They add conflicting patchs both
+        to sorted section and below it too. The git_sort tool should resolve
+        the sorted section and leave the rest with conflict markers.
+        """
+        names = {}
+
+        # local branch
+        names["mainline 0"] = self._format_patch("mainline 0", mainline="v0")
+
+        (self.ks_dir / 'series.conf').write_text(
+            tests_support.format_series((
+                (None, (
+                    names["mainline 0"],
+                )),
+            )))
+
+        subprocess.check_call(("git", "add", "series.conf", "patches.suse",),
+                              cwd=self.ks_dir, env=self.env, stdout=subprocess.DEVNULL)
+        subprocess.check_call(("git", "commit", "-m", "mainline 0",),
+                              cwd=self.ks_dir, env=self.env, stdout=subprocess.DEVNULL)
+
+        names["mainline 1"] = self._format_patch("mainline 1", mainline="v1")
+        names["downstream 0"] = self._format_patch("downstream 0")
+
+        (self.ks_dir / 'series.conf').write_text(
+            tests_support.format_series((
+                (None, (
+                    names["mainline 0"],
+                    names["mainline 1"],
+                )),
+                ), after=(
+                    names["downstream 0"],
+                )
+            ))
+
+        subprocess.check_call(("git", "add", "series.conf", "patches.suse",),
+                              cwd=self.ks_dir, env=self.env, stdout=subprocess.DEVNULL)
+        subprocess.check_call(("git", "commit", "-m", "mainline 1+downstream 0",),
+                              cwd=self.ks_dir, env=self.env, stdout=subprocess.DEVNULL)
+
+        # remote branch
+        subprocess.check_call(("git", "checkout", "-q", "-b", "other",
+                               "HEAD^",), cwd=self.ks_dir, env=self.env)
+        names["mainline 2"] = self._format_patch("mainline 2", mainline="v1")
+        names["downstream 1"] = self._format_patch("downstream 1")
+
+        (self.ks_dir / 'series.conf').write_text(
+            tests_support.format_series((
+                (None, (
+                    names["mainline 0"],
+                    names["mainline 2"],
+                )),
+                ), after=(
+                    names["downstream 1"],
+                )
+            ))
+
+        subprocess.check_call(("git", "add", "series.conf", "patches.suse",),
+                              cwd=self.ks_dir, env=self.env, stdout=subprocess.DEVNULL)
+        subprocess.check_call(("git", "commit", "-m", "downstream 1",),
+                              cwd=self.ks_dir, env=self.env, stdout=subprocess.DEVNULL)
+
+        subprocess.check_call(("git", "checkout", "-q", "master",), cwd=self.ks_dir, env=self.env)
+
+        return names
 
     def _build_moved_scenario(self):
         """
@@ -104,12 +199,8 @@ class TestMergeTool(unittest.TestCase):
         names = {}
 
         # local branch
-        names["mainline 0"] = tests_support.format_patch(
-            self.repo.get(self.commits["mainline 0"]), mainline="v0",
-            directory=self.patch_dir)
-        names["mainline 1"] = tests_support.format_patch(
-            self.repo.get(self.commits["mainline 1"]),
-            directory=self.patch_dir)
+        names["mainline 0"] = self._format_patch("mainline 0", mainline="v0")
+        names["mainline 1"] = self._format_patch("mainline 1")
 
         (self.ks_dir / 'series.conf').write_text(
             tests_support.format_series((
@@ -126,9 +217,7 @@ class TestMergeTool(unittest.TestCase):
         subprocess.check_call(("git", "commit", "-m", "mainline 0",),
                               cwd=self.ks_dir, env=self.env, stdout=subprocess.DEVNULL)
 
-        names["mainline 2"] = tests_support.format_patch(
-            self.repo.get(self.commits["mainline 2"]), mainline="v0",
-            directory=self.patch_dir)
+        names["mainline 2"] = self._format_patch("mainline 2", mainline="v0")
 
         (self.ks_dir / 'series.conf').write_text(
             tests_support.format_series((
@@ -149,9 +238,7 @@ class TestMergeTool(unittest.TestCase):
         # remote branch
         subprocess.check_call(("git", "checkout", "-q", "-b", "other",
                                "HEAD^",), cwd=self.ks_dir, env=self.env)
-        names["mainline 1"] = tests_support.format_patch(
-            self.repo.get(self.commits["mainline 1"]), mainline="v0",
-            directory=self.patch_dir)
+        names["mainline 1"] = self._format_patch("mainline 1", mainline="v0")
 
         (self.ks_dir / 'series.conf').write_text(
             tests_support.format_series((
@@ -198,8 +285,7 @@ class TestMergeTool(unittest.TestCase):
                                           "series.conf",), cwd=self.ks_dir, env=self.env)
         self.assertEqual(retval.decode().strip(), "M  series.conf")
 
-    @unittest.skipIf(sys.version_info < (3, 6), "python before 3.6 not supported, pygit2 features")
-    def test_moved_driver(self):
+    def _setup_merge_driver(self):
         # configure series_merge_tool as a merge driver instead of a
         # mergetool, mirroring scripts/extra-gitconfig and
         # scripts/install-git-drivers
@@ -213,6 +299,9 @@ class TestMergeTool(unittest.TestCase):
         (self.ks_dir / '.git' / 'info' / 'attributes').write_text(
             "series.conf\tmerge=git-sort\n")
 
+    @unittest.skipIf(sys.version_info < (3, 6), "python before 3.6 not supported, pygit2 features")
+    def test_moved_driver(self):
+        self._setup_merge_driver()
         names = self._build_moved_scenario()
 
         # the merge driver is invoked automatically and resolves the
@@ -242,3 +331,77 @@ class TestMergeTool(unittest.TestCase):
         self.assertEqual(
             (self.ks_dir / '.git' / 'MERGE_DRIVER_LOG').read_text().strip(),
             "series_merge_tool:series.conf")
+
+    def test_out_of_sorted(self):
+        names = self._build_out_of_sorted_scenario()
+
+        # test series_merge_tool as a mergetool
+        retval = subprocess.call(("git", "merge", "other",), cwd=self.ks_dir, env=self.env,
+                                       stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL)
+        self.assertEqual(retval, 1)
+        proc = subprocess.run(
+            ("git", "mergetool", "--tool=git-sort", "series.conf",), cwd=self.ks_dir, env=self.env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE)
+        self.assertEqual(proc.returncode, 1)
+        warnline = proc.stdout.decode().splitlines()[-1]
+        self.assertIn(
+            "Warning: conflicts outside of sorted section",
+            warnline)
+        partial_series = warnline.strip().split()[-1]
+
+        self.assertEqual(
+                tests_support.format_series((
+                    (None, (
+                        names["mainline 0"],
+                        names["mainline 1"],
+                        names["mainline 2"],
+                    )),
+                    ), after=(
+                        "<<<<<<<",
+                        names["downstream 0"],
+                        "=======",
+                        names["downstream 1"],
+                        ">>>>>>>\n",
+                    )
+                ),
+                TestMergeTool.MARK_LABELS.sub("", (self.ks_dir / partial_series).read_text()))
+        retval = subprocess.check_output(("git", "status", "--porcelain",
+                                          "series.conf",), cwd=self.ks_dir, env=self.env)
+        self.assertEqual(retval.decode().strip(), "UU series.conf")
+
+    @unittest.skipIf(sys.version_info < (3, 6), "python before 3.6 not supported, pygit2 features")
+    def test_out_of_sorted_driver(self):
+        self._setup_merge_driver()
+        names = self._build_out_of_sorted_scenario()
+
+        proc = subprocess.Popen(
+            ("git", "merge", "--no-edit", "other",), cwd=self.ks_dir, env=self.env,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+        proc.wait()
+        self.assertEqual(proc.returncode, 1)
+        stdout, _ = proc.communicate()
+        out_lines = [line.strip() for line in stdout.decode().splitlines()]
+        self.assertIn("1 commits added, 0 commits removed from base to remote.", out_lines)
+        self.assertIn("Warning: conflicts outside of sorted section, leaving merged result in series.conf", out_lines)
+
+        self.assertEqual(
+                tests_support.format_series((
+                    (None, (
+                        names["mainline 0"],
+                        names["mainline 1"],
+                        names["mainline 2"],
+                    )),
+                    ), after=(
+                        "<<<<<<<",
+                        names["downstream 0"],
+                        "=======",
+                        names["downstream 1"],
+                        ">>>>>>>\n",
+                    )
+                ),
+                TestMergeTool.MARK_LABELS.sub("", (self.ks_dir / 'series.conf').read_text()))
+        retval = subprocess.check_output(("git", "status", "--porcelain",
+                                          "series.conf",), cwd=self.ks_dir, env=self.env)
+        self.assertEqual(retval.decode().strip(), "UU series.conf")
