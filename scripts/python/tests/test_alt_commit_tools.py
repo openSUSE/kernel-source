@@ -94,6 +94,24 @@ class TestIgnoreFileHandling(unittest.TestCase):
         self.assertEqual(loaded_shas, set())
         self.assertEqual(resolved_path, ignore_file)
 
+    def test_resolve_ignored_path_finds_repo_file(self):
+        resolved = alt_lib.resolve_ignored_path()
+        self.assertTrue(os.path.isabs(resolved))
+        self.assertTrue(resolved.endswith("alt-commits-ignored.txt"))
+        self.assertTrue(os.path.exists(resolved))
+
+        # Test resolving ignored file with base_dir in a worktree structure
+        fake_pkg_dir = os.path.join(self.tmpdir, "scripts", "python", "alt_commits")
+        fake_alt_dir = os.path.join(self.tmpdir, "scripts", "alt-commits")
+        os.makedirs(fake_pkg_dir, exist_ok=True)
+        os.makedirs(fake_alt_dir, exist_ok=True)
+        dummy_ign = os.path.join(fake_alt_dir, alt_lib.IGNORED_NAME)
+        with open(dummy_ign, "w") as f:
+            f.write("dummy\n")
+
+        resolved_custom = alt_lib.resolve_ignored_path(base_dir=fake_pkg_dir)
+        self.assertEqual(os.path.realpath(resolved_custom), os.path.realpath(dummy_ign))
+
 
 @unittest.skipIf(sys.version_info < (3, 6), 'This code uses type annotations, python 3.6+ required to parse')
 class TestFileLock(unittest.TestCase):
@@ -206,6 +224,34 @@ class TestDbAndCliExecution(unittest.TestCase):
             conn.commit()
             conn.close()
             self.assertEqual(alt_lib.get_db_algorithm_version(tmp_db.name), 42)
+
+    def test_resolve_db_path_worktree(self):
+        main_repo = os.path.join(self.tmpdir, "main_repo")
+        wt_repo = os.path.join(self.tmpdir, "wt_repo")
+        git_env = os.environ.copy()
+        git_env.update({
+            "GIT_AUTHOR_NAME": "Test Author",
+            "GIT_AUTHOR_EMAIL": "author@example.com",
+            "GIT_COMMITTER_NAME": "Test Committer",
+            "GIT_COMMITTER_EMAIL": "committer@example.com",
+        })
+        subprocess.check_call(["git", "init", "--quiet", "-b", "master", main_repo], env=git_env)
+        subprocess.check_call(
+            ["git", "-C", main_repo, "commit", "--quiet", "--allow-empty", "-m", "init"], env=git_env
+        )
+        subprocess.check_call(
+            ["git", "-C", main_repo, "worktree", "add", "--quiet", wt_repo, "-b", "wt-branch"], env=git_env
+        )
+
+        wt_subdir = os.path.join(wt_repo, "scripts", "python", "alt_commits")
+        os.makedirs(wt_subdir, exist_ok=True)
+
+        resolved_main = alt_lib.resolve_db_path(base_dir=main_repo)
+        resolved_wt = alt_lib.resolve_db_path(base_dir=wt_subdir)
+
+        expected_db = os.path.join(main_repo, ".git", alt_lib.DB_NAME)
+        self.assertEqual(os.path.realpath(resolved_main), os.path.realpath(expected_db))
+        self.assertEqual(os.path.realpath(resolved_wt), os.path.realpath(expected_db))
 
 
 @unittest.skipIf(sys.version_info < (3, 6), 'This code uses type annotations, python 3.6+ required to parse')
@@ -487,3 +533,32 @@ class TestEndToEndCherryPickPipeline(unittest.TestCase):
         conn.close()
         self.assertIsNotNone(row)
         self.assertEqual(row[0], master_tip)
+
+    def test_scan_and_lookup_against_worktree_repo(self):
+        """Validates that scanning and querying works when target repo is a git worktree."""
+        wt_repo = os.path.join(self.test_dir, "wt_repo")
+        subprocess.check_call(
+            ["git", "-C", self.repo_dir, "worktree", "add", wt_repo, "-b", "wt-topic"],
+            env=self.git_env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+        wt_db = os.path.join(self.test_dir, "wt.db")
+        scan_tool = ALT_COMMITS_DIR / "alt-scan"
+        res = subprocess.run(
+            [sys.executable, str(scan_tool), wt_repo, "--db", wt_db, "--quiet"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+        )
+        self.assertEqual(res.returncode, 0, f"alt-scan against worktree failed: {res.stderr}")
+
+        lookup_tool = ALT_COMMITS_DIR / "alt-lookup"
+        res_cmp = subprocess.run(
+            [sys.executable, str(lookup_tool), "--db", wt_db, "--no-scan", self.sha_a, self.sha_b],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+        )
+        self.assertEqual(res_cmp.returncode, 0, f"alt-lookup comparison failed: {res_cmp.stderr}")
