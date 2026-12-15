@@ -107,7 +107,12 @@ def format_patch(commit, mainline=None, repo=None, references=None,
     return name
 
 
-def format_series(content):
+def format_series(sorted_sections, before=(), after=()):
+    def format_unsorted_line(line):
+        if isinstance(line, Path):
+            return "\t%s" % line
+        return line
+
     def format_section(section):
         if section[0] is not None:
             header = "\t# %s\n" % (section[0],)
@@ -115,7 +120,7 @@ def format_series(content):
             header = ""
         return "%s%s" % (header,
                          "\n".join(["\t%s" % (name,) for name in section[1]]),)
-    return \
+    sorted_lines = \
 """	########################################################
 	# sorted patches
 	########################################################
@@ -124,5 +129,10 @@ def format_series(content):
 	# end of sorted patches
 	########################################################
 """ % (
-    "\n\n".join(map(format_section, content)))
+    "\n\n".join(map(format_section, sorted_sections)))
+    return "\n".join((
+        "\n".join([format_unsorted_line(line) for line in before]),
+        sorted_lines,
+        "\n".join([format_unsorted_line(line) for line in after]),
+        ))
 
