@@ -28,7 +28,7 @@ class TestRepoResolution(unittest.TestCase):
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_resolve_repo_path_explicit_valid(self):
-        subprocess.check_call(["git", "init", "--quiet", self.tmpdir])
+        subprocess.check_call(["git", "init", "--quiet", "-b", "main", self.tmpdir])
         resolved = alt_lib.resolve_repo_path(self.tmpdir)
         self.assertEqual(resolved, os.path.realpath(self.tmpdir))
 
@@ -243,7 +243,7 @@ class TestEndToEndCherryPickPipeline(unittest.TestCase):
             )
 
         # Baseline commit
-        subprocess.check_call(["git", "init", "--quiet", self.repo_dir], env=self.git_env)
+        subprocess.check_call(["git", "init", "--quiet", "-b", "main", self.repo_dir], env=self.git_env)
         code_file = os.path.join(self.repo_dir, "net.c")
         with open(code_file, "w") as f:
             f.write("int active = 0;\n")
@@ -280,7 +280,7 @@ class TestEndToEndCherryPickPipeline(unittest.TestCase):
         git_run("commit", "-m", "fs: optimize read path", extra_env=env_rank2)
         self.sha_y = self._get_rev("HEAD")
 
-        git_run("checkout", "master")
+        git_run("checkout", "main")
         git_run("merge", "--no-ff", "-m", "Merge branch-rank2", "branch-rank2")
 
         # 3. Group 3: Commit M and Commit S (Rank 3: Identical subject + author date, differing diffs)
@@ -306,7 +306,7 @@ class TestEndToEndCherryPickPipeline(unittest.TestCase):
         git_run("commit", "-m", "driver: fix race condition", extra_env=env_rank3)
         self.sha_s = self._get_rev("HEAD")
 
-        git_run("checkout", "master")
+        git_run("checkout", "main")
         git_run("merge", "-s", "ours", "-m", "Merge branch-rank3", "branch-rank3")
 
         # Run alt-scan to detect all groups
