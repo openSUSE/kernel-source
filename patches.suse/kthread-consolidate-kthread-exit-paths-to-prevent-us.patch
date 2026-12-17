@@ -1,0 +1,216 @@
+From 28aaa9c39945b7925a1cc1d513c8f21ed38f5e4f Mon Sep 17 00:00:00 2001
+From: Christian Brauner <brauner@kernel.org>
+Date: Thu, 26 Feb 2026 10:43:55 +0100
+Subject: [PATCH] kthread: consolidate kthread exit paths to prevent
+ use-after-free
+Git-commit: 28aaa9c39945b7925a1cc1d513c8f21ed38f5e4f
+Patch-mainline: v7.0-rc3
+References: bsc#1292605
+
+Guillaume reported crashes via corrupted RCU callback function pointers
+during KUnit testing. The crash was traced back to the pidfs rhashtable
+conversion which replaced the 24-byte rb_node with an 8-byte rhash_head
+in struct pid, shrinking it from 160 to 144 bytes.
+
+struct kthread (without CONFIG_BLK_CGROUP) is also 144 bytes. With
+CONFIG_SLAB_MERGE_DEFAULT and SLAB_HWCACHE_ALIGN both round up to
+192 bytes and share the same slab cache. struct pid.rcu.func and
+struct kthread.affinity_node both sit at offset 0x78.
+
+When a kthread exits via make_task_dead() it bypasses kthread_exit() and
+misses the affinity_node cleanup. free_kthread_struct() frees the memory
+while the node is still linked into the global kthread_affinity_list. A
+subsequent list_del() by another kthread writes through dangling list
+pointers into the freed and reused memory, corrupting the pid's
+rcu.func pointer.
+
+Instead of patching free_kthread_struct() to handle the missed cleanup,
+consolidate all kthread exit paths. Turn kthread_exit() into a macro
+that calls do_exit() and add kthread_do_exit() which is called from
+do_exit() for any task with PF_KTHREAD set. This guarantees that
+kthread-specific cleanup always happens regardless of the exit path -
+make_task_dead(), direct do_exit(), or kthread_exit().
+
+Replace __to_kthread() with a new tsk_is_kthread() accessor in the
+public header. Export do_exit() since module code using the
+kthread_exit() macro now needs it directly.
+
+Reported-by: Guillaume Tucker <gtucker@gtucker.io>
+Tested-by: Guillaume Tucker <gtucker@gtucker.io>
+Tested-by: Mark Brown <broonie@kernel.org>
+Tested-by: David Gow <davidgow@google.com>
+Cc: <stable@vger.kernel.org>
+Link: https://lore.kernel.org/all/20260224-mittlerweile-besessen-2738831ae7f6@brauner
+Co-developed-by: Linus Torvalds <torvalds@linux-foundation.org>
+Fixes: 4d13f4304fa4 ("kthread: Implement preferred affinity")
+Signed-off-by: Linus Torvalds <torvalds@linux-foundation.org>
+Signed-off-by: Christian Brauner <brauner@kernel.org>
+Signed-off-by: Frederic Weisbecker <fweisbecker@suse.com>
+---
+ include/linux/kthread.h |   21 ++++++++++++++++++++-
+ kernel/exit.c           |    6 ++++++
+ kernel/kthread.c        |   42 +++++-------------------------------------
+ 3 files changed, 31 insertions(+), 38 deletions(-)
+
+--- a/include/linux/kthread.h
++++ b/include/linux/kthread.h
+@@ -7,6 +7,24 @@
+ 
+ struct mm_struct;
+ 
++/* opaque kthread data */
++struct kthread;
++
++/*
++ * When "(p->flags & PF_KTHREAD)" is set the task is a kthread and will
++ * always remain a kthread.  For kthreads p->worker_private always
++ * points to a struct kthread.  For tasks that are not kthreads
++ * p->worker_private is used to point to other things.
++ *
++ * Return NULL for any task that is not a kthread.
++ */
++static inline struct kthread *tsk_is_kthread(struct task_struct *p)
++{
++	if (p->flags & PF_KTHREAD)
++		return p->worker_private;
++	return NULL;
++}
++
+ __printf(4, 5)
+ struct task_struct *kthread_create_on_node(int (*threadfn)(void *data),
+ 					   void *data,
+@@ -98,8 +116,9 @@ void *kthread_probe_data(struct task_str
+ int kthread_park(struct task_struct *k);
+ void kthread_unpark(struct task_struct *k);
+ void kthread_parkme(void);
+-void kthread_exit(long result) __noreturn;
++#define kthread_exit(result) do_exit(result)
+ void kthread_complete_and_exit(struct completion *, long) __noreturn;
++void kthread_do_exit(struct kthread *, long);
+ 
+ int kthreadd(void *unused);
+ extern struct task_struct *kthreadd_task;
+--- a/kernel/exit.c
++++ b/kernel/exit.c
+@@ -882,6 +882,7 @@ static void synchronize_group_exit(struc
+ void __noreturn do_exit(long code)
+ {
+ 	struct task_struct *tsk = current;
++	struct kthread *kthread;
+ 	int group_dead;
+ 
+ 	WARN_ON(irqs_disabled());
+@@ -890,6 +891,10 @@ void __noreturn do_exit(long code)
+ 
+ 	WARN_ON(tsk->plug);
+ 
++	kthread = tsk_is_kthread(tsk);
++	if (unlikely(kthread))
++		kthread_do_exit(kthread, code);
++
+ 	kcov_task_exit(tsk);
+ 	kmsan_task_exit(tsk);
+ 
+@@ -995,6 +1000,7 @@ void __noreturn do_exit(long code)
+ 	lockdep_free_task(tsk);
+ 	do_task_dead();
+ }
++EXPORT_SYMBOL(do_exit);
+ 
+ void __noreturn make_task_dead(int signr)
+ {
+--- a/kernel/kthread.c
++++ b/kernel/kthread.c
+@@ -85,25 +85,6 @@ static inline struct kthread *to_kthread
+ 	return k->worker_private;
+ }
+ 
+-/*
+- * Variant of to_kthread() that doesn't assume @p is a kthread.
+- *
+- * Per construction; when:
+- *
+- *   (p->flags & PF_KTHREAD) && p->worker_private
+- *
+- * the task is both a kthread and struct kthread is persistent. However
+- * PF_KTHREAD on it's own is not, kernel_thread() can exec() (See umh.c and
+- * begin_new_exec()).
+- */
+-static inline struct kthread *__to_kthread(struct task_struct *p)
+-{
+-	void *kthread = p->worker_private;
+-	if (kthread && !(p->flags & PF_KTHREAD))
+-		kthread = NULL;
+-	return kthread;
+-}
+-
+ void get_kthread_comm(char *buf, size_t buf_size, struct task_struct *tsk)
+ {
+ 	struct kthread *kthread = to_kthread(tsk);
+@@ -194,7 +175,7 @@ EXPORT_SYMBOL_GPL(kthread_should_park);
+ 
+ bool kthread_should_stop_or_park(void)
+ {
+-	struct kthread *kthread = __to_kthread(current);
++	struct kthread *kthread = tsk_is_kthread(current);
+ 
+ 	if (!kthread)
+ 		return false;
+@@ -235,7 +216,7 @@ EXPORT_SYMBOL_GPL(kthread_freezable_shou
+  */
+ void *kthread_func(struct task_struct *task)
+ {
+-	struct kthread *kthread = __to_kthread(task);
++	struct kthread *kthread = tsk_is_kthread(task);
+ 	if (kthread)
+ 		return kthread->threadfn;
+ 	return NULL;
+@@ -267,7 +248,7 @@ EXPORT_SYMBOL_GPL(kthread_data);
+  */
+ void *kthread_probe_data(struct task_struct *task)
+ {
+-	struct kthread *kthread = __to_kthread(task);
++	struct kthread *kthread = tsk_is_kthread(task);
+ 	void *data = NULL;
+ 
+ 	if (kthread)
+@@ -310,19 +291,8 @@ void kthread_parkme(void)
+ }
+ EXPORT_SYMBOL_GPL(kthread_parkme);
+ 
+-/**
+- * kthread_exit - Cause the current kthread return @result to kthread_stop().
+- * @result: The integer value to return to kthread_stop().
+- *
+- * While kthread_exit can be called directly, it exists so that
+- * functions which do some additional work in non-modular code such as
+- * module_put_and_kthread_exit can be implemented.
+- *
+- * Does not return.
+- */
+-void __noreturn kthread_exit(long result)
++void kthread_do_exit(struct kthread *kthread, long result)
+ {
+-	struct kthread *kthread = to_kthread(current);
+ 	kthread->result = result;
+ 	if (!list_empty(&kthread->hotplug_node)) {
+ 		mutex_lock(&kthreads_hotplug_lock);
+@@ -334,9 +304,7 @@ void __noreturn kthread_exit(long result
+ 			kthread->preferred_affinity = NULL;
+ 		}
+ 	}
+-	do_exit(0);
+ }
+-EXPORT_SYMBOL(kthread_exit);
+ 
+ /**
+  * kthread_complete_and_exit - Exit the current kthread.
+@@ -683,7 +651,7 @@ void kthread_set_per_cpu(struct task_str
+ 
+ bool kthread_is_per_cpu(struct task_struct *p)
+ {
+-	struct kthread *kthread = __to_kthread(p);
++	struct kthread *kthread = tsk_is_kthread(p);
+ 	if (!kthread)
+ 		return false;
+ 
