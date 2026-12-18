@@ -89,38 +89,49 @@ def resolve_repo_path(repo_param: Optional[str] = None) -> str:
     return repo_path
 
 
-def resolve_db_path(db_param: Optional[str] = None) -> str:
-    """Resolves DB path, defaulting to .git/alt-commits.db inside the kernel-source repository."""
+def resolve_db_path(
+    db_param: Optional[str] = None,
+    base_dir: Optional[str] = None,
+) -> str:
+    """Resolves DB path, defaulting to .git/alt-commits.db inside the common Git directory."""
     if db_param:
         return os.path.abspath(os.path.expanduser(db_param))
 
-    script_dir = os.path.dirname(os.path.abspath(__file__))
+    script_dir = base_dir or os.path.dirname(os.path.abspath(__file__))
     try:
         res = subprocess.run(
-            ["git", "rev-parse", "--git-path", DB_NAME],
+            ["git", "rev-parse", "--git-common-dir"],
             cwd=script_dir,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             universal_newlines=True,
             check=True,
         )
-        git_db = res.stdout.strip()
-        if git_db:
-            if not os.path.isabs(git_db):
-                return os.path.abspath(os.path.join(script_dir, git_db))
-            return os.path.abspath(git_db)
+        common_dir = res.stdout.strip()
+        if common_dir:
+            if not os.path.isabs(common_dir):
+                common_dir = os.path.normpath(os.path.join(script_dir, common_dir))
+            return os.path.join(common_dir, DB_NAME)
     except Exception:
         pass
 
     return os.path.abspath(os.path.join(script_dir, DB_NAME))
 
 
-def resolve_ignored_path(ignored_param: Optional[str] = None) -> str:
+def resolve_ignored_path(
+    ignored_param: Optional[str] = None,
+    base_dir: Optional[str] = None,
+) -> str:
     """Resolves default target path for local ignored file saving."""
     if ignored_param:
         return os.path.abspath(os.path.expanduser(ignored_param))
 
-    script_dir = os.path.dirname(os.path.abspath(__file__))
+    script_dir = base_dir or os.path.dirname(os.path.abspath(__file__))
+    alt_commits_dir = os.path.normpath(os.path.join(script_dir, "..", "..", "alt-commits"))
+    candidate = os.path.join(alt_commits_dir, IGNORED_NAME)
+    if os.path.exists(candidate):
+        return candidate
+
     script_ignored = os.path.join(script_dir, IGNORED_NAME)
     if os.path.exists(script_ignored):
         return script_ignored
