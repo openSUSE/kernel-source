@@ -771,10 +771,10 @@ def process_repository(
         last_commit = get_last_processed_commit(db_path, repo_path, verbose, quiet)
 
     if last_commit:
-        rev_spec = f"{last_commit}..HEAD"
+        rev_spec = f"{last_commit}..master"
         log_status(f"Resuming scan from last commit checkpoint: {last_commit[:10]}...", verbose, quiet)
     else:
-        rev_spec = "HEAD"
+        rev_spec = "master"
         log_status("Starting full scan from beginning of repository...", verbose, quiet)
 
     t0 = time.perf_counter()
@@ -840,7 +840,7 @@ def process_repository(
     # 4. Summary & DB Persistence (after worker pool is fully closed)
     latest_commit: Optional[str] = None
     try:
-        latest_commit = run_git(["git", "rev-parse", "HEAD"], cwd=repo_path)
+        latest_commit = run_git(["git", "rev-parse", "master"], cwd=repo_path)
     except Exception:
         latest_commit = new_commits[-1] if new_commits else None
 
