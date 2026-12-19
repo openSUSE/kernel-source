@@ -1,0 +1,180 @@
+From: Ridong Chen <chenridong@xiaomi.com>
+Date: Sat, 28 Nov 2026 09:05:35 +0800
+Subject: [PATCH] sched/isolation: Publish new HK_TYPE_DOMAIN cpumask under
+ cpuset_mutex
+References: bsc#1012628
+Patch-mainline: 7.3.10
+Git-commit: 05afa0c55015b3c7f3c2136dde7fbcfe5195b21f
+
+commit 05afa0c55015b3c7f3c2136dde7fbcfe5195b21f upstream.
+
+Commit a84097e625f2 ("cgroup/cpuset: Call housekeeping_update() without
+holding cpus_read_lock") calls housekeeping_update() after dropping
+cpus_read_lock and cpuset_mutex, so the HK_TYPE_DOMAIN cpumask is now
+switched and freed outside of those locks. But readers holding either
+lock may still access it without rcu_read_lock() as allowed by
+housekeeping_dereference_check(), and synchronize_rcu() doesn't wait
+for them:
+
+  CPU A                                  CPU B
+  rebuild_sched_domains()                cpuset_update_sd_hk_unlock()
+                                           mutex_unlock(&cpuset_mutex)
+                                           cpus_read_unlock()
+    mutex_lock(&cpuset_mutex)
+    p = housekeeping_cpumask(DOMAIN)
+                                           housekeeping_update()
+                                             rcu_assign_pointer()
+                                             synchronize_rcu()
+                                             kfree(old)
+    access p <- UAF
+
+Fix it by moving the pointer switch into housekeeping_publish(), which
+is called before dropping the locks. Then CPU A either finishes before
+CPU B switches the pointer, or only sees the new cpumask:
+
+  CPU A                                  CPU B
+                                         cpuset_update_sd_hk_unlock()
+                                           housekeeping_publish()
+                                             rcu_assign_pointer()
+    mutex_lock(&cpuset_mutex) <- wait
+                                           mutex_unlock(&cpuset_mutex)
+                                           cpus_read_unlock()
+    p = housekeeping_cpumask(DOMAIN)       housekeeping_update()
+        <- new cpumask                       synchronize_rcu()
+                                             kfree(old)
+
+The rest of housekeeping_update(), including the workqueue flushes,
+still runs without those locks.
+
+Fixes: a84097e625f2 ("cgroup/cpuset: Call housekeeping_update() without holding cpus_read_lock")
+Cc: stable@vger.kernel.org # v7.0+
+Acked-by: Tejun Heo <tj@kernel.org>
+Reviewed-by: Frederic Weisbecker <frederic@kernel.org>
+Acked-by: Waiman Long <longman@redhat.com>
+Signed-off-by: Ridong Chen <chenridong@xiaomi.com>
+Signed-off-by: Tejun Heo <tj@kernel.org>
+Signed-off-by: Greg Kroah-Hartman <gregkh@linuxfoundation.org>
+Signed-off-by: Jiri Slaby <jslaby@suse.cz>
+---
+ include/linux/sched/isolation.h |  6 ++++--
+ kernel/cgroup/cpuset.c          | 12 ++++++++----
+ kernel/sched/isolation.c        | 23 ++++++++++++++++-------
+ 3 files changed, 28 insertions(+), 13 deletions(-)
+
+diff --git a/include/linux/sched/isolation.h b/include/linux/sched/isolation.h
+index ae5109450ac9..cb7f07cf1c41 100644
+--- a/include/linux/sched/isolation.h
++++ b/include/linux/sched/isolation.h
+@@ -43,7 +43,8 @@ extern const struct cpumask *housekeeping_cpumask(enum hk_type type);
+ extern bool housekeeping_enabled(enum hk_type type);
+ extern void housekeeping_affine(struct task_struct *t, enum hk_type type);
+ extern bool housekeeping_test_cpu(int cpu, enum hk_type type);
+-extern int housekeeping_update(struct cpumask *isol_mask);
++extern struct cpumask *housekeeping_publish(struct cpumask *isol_mask);
++extern void housekeeping_update(struct cpumask *isol_mask, struct cpumask *old);
+ extern void __init housekeeping_set_cpu(int cpu, enum hk_type type);
+ extern void __init housekeeping_init(void);
+ 
+@@ -72,7 +73,8 @@ static inline bool housekeeping_test_cpu(int cpu, enum hk_type type)
+ 	return true;
+ }
+ 
+-static inline int housekeeping_update(struct cpumask *isol_mask) { return 0; }
++static inline struct cpumask *housekeeping_publish(struct cpumask *isol_mask) { return NULL; }
++static inline void housekeeping_update(struct cpumask *isol_mask, struct cpumask *old) { }
+ static inline void housekeeping_set_cpu(int cpu, enum hk_type type) { }
+ static inline void housekeeping_init(void) { }
+ #endif /* CONFIG_CPU_ISOLATION */
+diff --git a/kernel/cgroup/cpuset.c b/kernel/cgroup/cpuset.c
+index 1d3dedcca871..8e8f84e03c36 100644
+--- a/kernel/cgroup/cpuset.c
++++ b/kernel/cgroup/cpuset.c
+@@ -1569,17 +1569,21 @@ static void cpuset_update_sd_hk_unlock(void)
+ 		rebuild_sched_domains_locked();
+ 
+ 	if (update_housekeeping) {
++		struct cpumask *old;
++
+ 		update_housekeeping = false;
+ 		cpumask_copy(isolated_hk_cpus, isolated_cpus);
+ 
+ 		/*
+-		 * housekeeping_update() is now called without holding
+-		 * cpus_read_lock and cpuset_mutex. Only cpuset_top_mutex
+-		 * is still being held for mutual exclusion.
++		 * Publish the new cpumask with cpus_read_lock and cpuset_mutex
++		 * held, but call housekeeping_update() without them. Only
++		 * cpuset_top_mutex is still being held for mutual exclusion.
+ 		 */
++		old = housekeeping_publish(isolated_hk_cpus);
+ 		mutex_unlock(&cpuset_mutex);
+ 		cpus_read_unlock();
+-		WARN_ON_ONCE(housekeeping_update(isolated_hk_cpus));
++		if (!WARN_ON_ONCE(IS_ERR(old)))
++			housekeeping_update(isolated_hk_cpus, old);
+ 		mutex_unlock(&cpuset_top_mutex);
+ 	} else {
+ 		cpuset_full_unlock();
+diff --git a/kernel/sched/isolation.c b/kernel/sched/isolation.c
+index c0c8b8862cbd..d6318f81c216 100644
+--- a/kernel/sched/isolation.c
++++ b/kernel/sched/isolation.c
+@@ -131,23 +131,26 @@ void __init housekeeping_set_cpu(int cpu, enum hk_type type)
+ 		cpumask_set_cpu(cpu, housekeeping_cpumask_dereference(type));
+ }
+ 
+-int housekeeping_update(struct cpumask *isol_mask)
++/* Called with cpus_read_lock and cpuset_mutex held */
++struct cpumask *housekeeping_publish(struct cpumask *isol_mask)
+ {
+ 	struct cpumask *trial, *old = NULL;
+-	int err;
++
++	lockdep_assert_cpus_held();
++	lockdep_assert_cpuset_lock_held();
+ 
+ 	trial = kmalloc(cpumask_size(), GFP_KERNEL);
+ 	if (!trial)
+-		return -ENOMEM;
++		return ERR_PTR(-ENOMEM);
+ 
+ 	cpumask_andnot(trial, housekeeping_cpumask(HK_TYPE_DOMAIN_BOOT), isol_mask);
+ 	if (!cpumask_intersects(trial, cpu_online_mask)) {
+ 		kfree(trial);
+-		return -EINVAL;
++		return ERR_PTR(-EINVAL);
+ 	}
+ 
+ 	if (!housekeeping.flags)
+-		static_branch_enable(&housekeeping_overridden);
++		static_branch_enable_cpuslocked(&housekeeping_overridden);
+ 
+ 	if (housekeeping.flags & HK_FLAG_DOMAIN)
+ 		old = housekeeping_cpumask_dereference(HK_TYPE_DOMAIN);
+@@ -155,6 +158,14 @@ int housekeeping_update(struct cpumask *isol_mask)
+ 		WRITE_ONCE(housekeeping.flags, housekeeping.flags | HK_FLAG_DOMAIN);
+ 	rcu_assign_pointer(housekeeping.cpumasks[HK_TYPE_DOMAIN], trial);
+ 
++	return old;
++}
++
++/* Called without cpus_read_lock and cpuset_mutex held */
++void housekeeping_update(struct cpumask *isol_mask, struct cpumask *old)
++{
++	int err;
++
+ 	synchronize_rcu();
+ 
+ 	pci_probe_flush_workqueue();
+@@ -171,8 +182,6 @@ int housekeeping_update(struct cpumask *isol_mask)
+ 	WARN_ON_ONCE(err < 0);
+ 
+ 	kfree(old);
+-
+-	return 0;
+ }
+ 
+ void __init housekeeping_init(void)
+-- 
+2.56.1
+

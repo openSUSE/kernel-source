@@ -1,0 +1,267 @@
+From: Rongguang Wei <weirongguang@kylinos.cn>
+Date: Wed, 2 Dec 2026 15:21:57 +0800
+Subject: [PATCH] tun: keep the socket filter on the device
+References: bsc#1012628
+Patch-mainline: 7.3.10
+Git-commit: 615814dda4752c03c7b5d1a942e6051c9d1ce97a
+
+[ Upstream commit 615814dda4752c03c7b5d1a942e6051c9d1ce97a ]
+
+TUNATTACHFILTER copies only the sock_fprog header, so tun->fprog.filter
+stays a pointer into the address space of the process that issued the
+ioctl, and tun_attach() reads it again whenever a queue is attached later.
+That is not limited to persistent devices: the re-attach block is gated on
+tun->filter_attached, which TUNATTACHFILTER sets on any TAP, and
+tun_set_queue() always passes skip_filter == false, so adding a queue to a
+multiqueue TAP and every TUNSETQUEUE with IFF_ATTACH_QUEUE get there too.
+
+When the read succeeds, tun_attach() returns early and leaves the queue
+unpublished, so the ioctl reports success for a queue that was never
+attached. When the read fails, the inverted check swallows the error and
+the queue is attached without a filter. On a detached tfile the error
+survives, so the ioctl reports failure for a queue that was attached.
+
+Keep the program on the device instead: TUNATTACHFILTER builds it once with
+bpf_prog_create_from_user() and stores it in tun->cbpf_prog, and
+tun_net_xmit() runs it from there. A per-queue flag records whether the
+queue was attached with IFF_NOFILTER, so a queue attached later does not
+depend on the caller's buffer at all.
+
+The program now runs with bpf_prog_run_clear_cb() and pskb_trim() instead
+of sk_filter_trim_cap(), which also drops pfmemalloc skbs, runs the cgroup
+ingress hook and security_sock_rcv_skb(), runs the program with skb->sk set
+and saves and restores skb->cb. Those belong to the socket receive path
+that TUNATTACHFILTER used as an implementation detail; the tun eBPF filters
+already run with the cb cleared. TUNATTACHFILTER is also no longer limited
+by net.core.optmem_max, because bpf_prog_create_from_user() charges the
+program to the memory cgroup.
+
+The inverted check was discovered by manual code inspection first.
+
+Fixes: 54f968d6efdb ("tuntap: move socket to tun_file")
+Suggested-by: Alexei Starovoitov <alexei.starovoitov@gmail.com>
+Signed-off-by: Rongguang Wei <weirongguang@kylinos.cn>
+Link: https://patch.msgid.link/20261202072158.115822-2-clementwei90@163.com
+Signed-off-by: Willem de Bruijn <willemb@google.com>
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+Signed-off-by: Jiri Slaby <jslaby@suse.cz>
+---
+ drivers/net/tun.c | 93 ++++++++++++++++++++++-------------------------
+ 1 file changed, 43 insertions(+), 50 deletions(-)
+
+diff --git a/drivers/net/tun.c b/drivers/net/tun.c
+index 30d5dc4c1567..fc2f0d56bb92 100644
+--- a/drivers/net/tun.c
++++ b/drivers/net/tun.c
+@@ -136,6 +136,7 @@ struct tun_file {
+ 	struct fasync_struct *fasync;
+ 	/* only used for fasnyc */
+ 	unsigned int flags;
++	bool nofilter;			/* attached with IFF_NOFILTER */
+ 	union {
+ 		u16 queue_index;
+ 		unsigned int ifindex;
+@@ -177,8 +178,8 @@ struct tun_prog {
+ };
+ 
+ /* Since the socket were moved to tun_file, to preserve the behavior of persist
+- * device, socket filter, sndbuf and vnet header size were restore when the
+- * file were attached to a persist device.
++ * device, sndbuf and vnet header size were restore when the file were attached
++ * to a persist device.
+  */
+ struct tun_struct {
+ 	struct tun_file __rcu	*tfiles[MAX_TAP_QUEUES];
+@@ -197,9 +198,7 @@ struct tun_struct {
+ 	int			vnet_hdr_sz;
+ 	int			sndbuf;
+ 	struct tap_filter	txflt;
+-	struct sock_fprog	fprog;
+-	/* protected by rtnl lock */
+-	bool			filter_attached;
++	struct sock_fprog	fprog;		/* header, for TUNGETFILTER */
+ 	u32			msg_enable;
+ 	spinlock_t lock;
+ 	struct hlist_head flows[TUN_NUM_FLOW_ENTRIES];
+@@ -214,6 +213,7 @@ struct tun_struct {
+ 	struct bpf_prog __rcu *xdp_prog;
+ 	struct tun_prog __rcu *steering_prog;
+ 	struct tun_prog __rcu *filter_prog;
++	struct tun_prog __rcu *cbpf_prog;	/* from TUNATTACHFILTER */
+ 	struct ethtool_link_ksettings link_ksettings;
+ 	/* init args */
+ 	struct file *file;
+@@ -743,7 +743,7 @@ static void tun_force_wake_queue(struct tun_struct *tun,
+ }
+ 
+ static int tun_attach(struct tun_struct *tun, struct file *file,
+-		      bool skip_filter, bool napi, bool napi_frags,
++		      bool nofilter, bool napi, bool napi_frags,
+ 		      bool publish_tun)
+ {
+ 	struct tun_file *tfile = file->private_data;
+@@ -769,15 +769,6 @@ static int tun_attach(struct tun_struct *tun, struct file *file,
+ 
+ 	err = 0;
+ 
+-	/* Re-attach the filter to persist device */
+-	if (!skip_filter && (tun->filter_attached == true)) {
+-		lock_sock(tfile->socket.sk);
+-		err = sk_attach_filter(&tun->fprog, tfile->socket.sk);
+-		release_sock(tfile->socket.sk);
+-		if (!err)
+-			goto out;
+-	}
+-
+ 	if (!tfile->detached &&
+ 	    ptr_ring_resize(&tfile->tx_ring, dev->tx_queue_len,
+ 			    GFP_KERNEL, tun_ptr_free)) {
+@@ -831,6 +822,7 @@ static int tun_attach(struct tun_struct *tun, struct file *file,
+ 	 * initialized tfile; otherwise we risk using half-initialized
+ 	 * object.
+ 	 */
++	WRITE_ONCE(tfile->nofilter, nofilter);
+ 	if (publish_tun)
+ 		rcu_assign_pointer(tfile->tun, tun);
+ 	rcu_assign_pointer(tun->tfiles[tun->numqueues], tfile);
+@@ -1083,6 +1075,7 @@ static netdev_tx_t tun_net_xmit(struct sk_buff *skb, struct net_device *dev)
+ 	int txq = skb->queue_mapping;
+ 	struct netdev_queue *queue;
+ 	struct tun_file *tfile;
++	struct tun_prog *prog;
+ 	int len = skb->len;
+ 	int ret;
+ 
+@@ -1108,10 +1101,20 @@ static netdev_tx_t tun_net_xmit(struct sk_buff *skb, struct net_device *dev)
+ 		goto drop;
+ 	}
+ 
+-	if (tfile->socket.sk->sk_filter) {
+-		drop_reason = sk_filter_reason(tfile->socket.sk, skb);
+-		if (drop_reason)
++	/* Classic filter set with TUNATTACHFILTER.  A queue attached with
++	 * IFF_NOFILTER does not run it.
++	 */
++	prog = rcu_dereference(tun->cbpf_prog);
++	if (prog && !READ_ONCE(tfile->nofilter)) {
++		/* A filter returning 0 drops the packet, any other value is
++		 * the length to keep.  pskb_trim() does nothing when that
++		 * length is larger than the skb.
++		 */
++		len = bpf_prog_run_clear_cb(prog->prog, skb);
++		if (!len || pskb_trim(skb, len)) {
++			drop_reason = SKB_DROP_REASON_SOCKET_FILTER;
+ 			goto drop;
++		}
+ 	}
+ 
+ 	len = run_ebpf_filter(tun, skb, len);
+@@ -2447,6 +2450,7 @@ static void tun_free_netdev(struct net_device *dev)
+ 	security_tun_dev_free_security(tun->security);
+ 	__tun_set_ebpf(tun, &tun->steering_prog, NULL);
+ 	__tun_set_ebpf(tun, &tun->filter_prog, NULL);
++	__tun_set_ebpf(tun, &tun->cbpf_prog, NULL);
+ }
+ 
+ static void tun_setup(struct net_device *dev)
+@@ -3016,7 +3020,6 @@ static int tun_set_iff(struct net *net, struct file *file, struct ifreq *ifr)
+ 		tun->vnet_hdr_sz = sizeof(struct virtio_net_hdr);
+ 
+ 		tun->align = NET_SKB_PAD;
+-		tun->filter_attached = false;
+ 		tun->sndbuf = tfile->socket.sk->sk_sndbuf;
+ 		tun->rx_batched = 0;
+ 		RCU_INIT_POINTER(tun->steering_prog, NULL);
+@@ -3120,39 +3123,34 @@ static int set_offload(struct tun_struct *tun, unsigned long arg)
+ 	return 0;
+ }
+ 
+-static void tun_detach_filter(struct tun_struct *tun, int n)
++static int tun_attach_filter(struct tun_struct *tun, void __user *data)
+ {
+-	int i;
++	struct sock_fprog fprog;
+ 	struct tun_file *tfile;
++	struct bpf_prog *prog;
++	int i, ret;
+ 
+-	for (i = 0; i < n; i++) {
+-		tfile = rtnl_dereference(tun->tfiles[i]);
+-		lock_sock(tfile->socket.sk);
+-		sk_detach_filter(tfile->socket.sk);
+-		release_sock(tfile->socket.sk);
+-	}
++	if (copy_from_user(&fprog, data, sizeof(fprog)))
++		return -EFAULT;
+ 
+-	tun->filter_attached = false;
+-}
++	ret = bpf_prog_create_from_user(&prog, &fprog, NULL, false);
++	if (ret)
++		return ret;
+ 
+-static int tun_attach_filter(struct tun_struct *tun)
+-{
+-	int i, ret = 0;
+-	struct tun_file *tfile;
++	ret = __tun_set_ebpf(tun, &tun->cbpf_prog, prog);
++	if (ret) {
++		bpf_prog_destroy(prog);
++		return ret;
++	}
+ 
+ 	for (i = 0; i < tun->numqueues; i++) {
+ 		tfile = rtnl_dereference(tun->tfiles[i]);
+-		lock_sock(tfile->socket.sk);
+-		ret = sk_attach_filter(&tun->fprog, tfile->socket.sk);
+-		release_sock(tfile->socket.sk);
+-		if (ret) {
+-			tun_detach_filter(tun, i);
+-			return ret;
+-		}
++		WRITE_ONCE(tfile->nofilter, false);
+ 	}
+ 
+-	tun->filter_attached = true;
+-	return ret;
++	/* Only TUNGETFILTER reads it */
++	tun->fprog = fprog;
++	return 0;
+ }
+ 
+ static void tun_set_sndbuf(struct tun_struct *tun)
+@@ -3348,7 +3346,7 @@ static long __tun_chr_ioctl(struct file *file, unsigned int cmd,
+ 
+ 		if (tfile->detached)
+ 			ifr.ifr_flags |= IFF_DETACH_QUEUE;
+-		if (!tfile->socket.sk->sk_filter)
++		if (tfile->nofilter || !rcu_access_pointer(tun->cbpf_prog))
+ 			ifr.ifr_flags |= IFF_NOFILTER;
+ 
+ 		if (copy_to_user(argp, &ifr, ifreq_len))
+@@ -3502,11 +3500,7 @@ static long __tun_chr_ioctl(struct file *file, unsigned int cmd,
+ 		ret = -EINVAL;
+ 		if ((tun->flags & TUN_TYPE_MASK) != IFF_TAP)
+ 			break;
+-		ret = -EFAULT;
+-		if (copy_from_user(&tun->fprog, argp, sizeof(tun->fprog)))
+-			break;
+-
+-		ret = tun_attach_filter(tun);
++		ret = tun_attach_filter(tun, argp);
+ 		break;
+ 
+ 	case TUNDETACHFILTER:
+@@ -3514,8 +3508,7 @@ static long __tun_chr_ioctl(struct file *file, unsigned int cmd,
+ 		ret = -EINVAL;
+ 		if ((tun->flags & TUN_TYPE_MASK) != IFF_TAP)
+ 			break;
+-		ret = 0;
+-		tun_detach_filter(tun, tun->numqueues);
++		ret = __tun_set_ebpf(tun, &tun->cbpf_prog, NULL);
+ 		break;
+ 
+ 	case TUNGETFILTER:
+-- 
+2.56.1
+

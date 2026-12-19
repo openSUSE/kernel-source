@@ -1,0 +1,135 @@
+From: Ian Bridges <icb@fastmail.org>
+Date: Wed, 11 Nov 2026 21:18:50 -0600
+Subject: [PATCH] ksmbd: fix out-of-bounds read in expired-session LOCK check
+References: bsc#1012628
+Patch-mainline: 7.3.10
+Git-commit: 91d16c8a2d6b161eac4907eb5a9442510e4f2ce2
+
+commit 91d16c8a2d6b161eac4907eb5a9442510e4f2ce2 upstream.
+
+smb2_session_expired_cmd_allowed() runs from smb2_check_user_session()
+before ksmbd_smb2_check_message() has validated the request. For a LOCK
+on an expired Kerberos session it scans the lock elements, using the
+unvalidated NextCommand field as the command length. A malformed request
+makes it read past the request buffer.
+
+  BUG: KASAN: slab-out-of-bounds in smb2_session_expired_cmd_allowed+0x260/0x2a0 [ksmbd]
+  Call Trace:
+   smb2_session_expired_cmd_allowed+0x260/0x2a0 [ksmbd]
+   smb2_check_user_session+0x4ff/0x680 [ksmbd]
+   handle_ksmbd_work+0x465/0x1cb0 [ksmbd]
+
+Decide whether a command may run on an expired session from the command
+alone. Move the unlock-only rule for LOCK into smb2_lock(), which runs
+after the request has been validated. An expired session can still
+release byte-range locks but cannot take new ones, as before.
+
+A LOCK on an expired session now goes through the normal request checks
+before smb2_lock() sees it, as CLOSE and LOGOFF already do. A malformed
+one is rejected by those checks instead of returning
+STATUS_NETWORK_SESSION_EXPIRED.
+
+Fixes: a47634cd729b ("ksmbd: expire SMB sessions when Kerberos tickets expire")
+Cc: stable@vger.kernel.org
+Signed-off-by: Ian Bridges <icb@fastmail.org>
+Tested-by: Michail Andreas Michalopoulos <mike.michalo@gmail.com>
+Signed-off-by: Namjae Jeon <linkinjeon@kernel.org>
+Signed-off-by: Greg Kroah-Hartman <gregkh@linuxfoundation.org>
+Signed-off-by: Jiri Slaby <jslaby@suse.cz>
+---
+ fs/smb/server/smb2pdu.c | 57 +++++++++++++++++------------------------
+ 1 file changed, 23 insertions(+), 34 deletions(-)
+
+diff --git a/fs/smb/server/smb2pdu.c b/fs/smb/server/smb2pdu.c
+index 213310bc41a1..84746a731ba3 100644
+--- a/fs/smb/server/smb2pdu.c
++++ b/fs/smb/server/smb2pdu.c
+@@ -1022,39 +1022,15 @@ int smb2_allocate_rsp_buf(struct ksmbd_work *work)
+ 	return 0;
+ }
+ 
+-static bool smb2_session_expired_cmd_allowed(struct ksmbd_work *work,
+-					      unsigned int cmd)
++/*
++ * MS-SMB2 3.3.5.2.9 lets LOGOFF, CLOSE and LOCK proceed on an expired
++ * session. CANCEL is allowed too. For LOCK, smb2_lock() allows only
++ * unlocks, after the request has been validated.
++ */
++static bool smb2_session_expired_cmd_allowed(unsigned int cmd)
+ {
+-	struct smb2_lock_req *req;
+-	unsigned int len, lock_count, i;
+-
+-	if (cmd == SMB2_CANCEL_HE || cmd == SMB2_CLOSE_HE ||
+-	    cmd == SMB2_LOGOFF_HE)
+-		return true;
+-	if (cmd != SMB2_LOCK_HE)
+-		return false;
+-
+-	req = ksmbd_req_buf_next(work);
+-	if (req->hdr.NextCommand)
+-		len = le32_to_cpu(req->hdr.NextCommand);
+-	else {
+-		len = get_rfc1002_len(work->request_buf);
+-		if (len < work->next_smb2_rcv_hdr_off)
+-			return false;
+-		len -= work->next_smb2_rcv_hdr_off;
+-	}
+-
+-	lock_count = le16_to_cpu(req->LockCount);
+-	if (!lock_count || len < offsetof(struct smb2_lock_req, locks) ||
+-	    lock_count > (len - offsetof(struct smb2_lock_req, locks)) /
+-			 sizeof(struct smb2_lock_element))
+-		return false;
+-
+-	for (i = 0; i < lock_count; i++) {
+-		if (le32_to_cpu(req->locks[i].Flags) != SMB2_LOCKFLAG_UNLOCK)
+-			return false;
+-	}
+-	return true;
++	return cmd == SMB2_CANCEL_HE || cmd == SMB2_CLOSE_HE ||
++	       cmd == SMB2_LOGOFF_HE || cmd == SMB2_LOCK_HE;
+ }
+ 
+ static bool smb2_session_kerberos_expired(struct ksmbd_session *sess)
+@@ -1132,7 +1108,7 @@ int smb2_check_user_session(struct ksmbd_work *work)
+ 			pr_err("compound request on a non-valid session (state %d)\n",
+ 					work->sess->state);
+ 			if (smb2_session_kerberos_expired(work->sess) &&
+-			    smb2_session_expired_cmd_allowed(work, cmd))
++			    smb2_session_expired_cmd_allowed(cmd))
+ 				return 1;
+ 			return smb2_session_kerberos_expired(work->sess) ?
+ 				-EKEYEXPIRED : -EINVAL;
+@@ -1144,7 +1120,7 @@ int smb2_check_user_session(struct ksmbd_work *work)
+ 	work->sess = ksmbd_session_lookup_all_states(conn, sess_id);
+ 	if (work->sess) {
+ 		if (smb2_session_kerberos_expired(work->sess)) {
+-			return smb2_session_expired_cmd_allowed(work, cmd) ?
++			return smb2_session_expired_cmd_allowed(cmd) ?
+ 				1 : -EKEYEXPIRED;
+ 		}
+ 		if (work->sess->state != SMB2_SESSION_VALID) {
+@@ -10454,6 +10430,19 @@ int smb2_lock(struct ksmbd_work *work)
+ 	if (smb2_compound_has_failed(work, &rsp->hdr))
+ 		return -EACCES;
+ 
++	/* An expired session may release byte-range locks, not take them. */
++	if (work->sess && smb2_session_kerberos_expired(work->sess)) {
++		lock_count = le16_to_cpu(req->LockCount);
++		for (i = 0; i < lock_count; i++) {
++			if (le32_to_cpu(req->locks[i].Flags) !=
++			    SMB2_LOCKFLAG_UNLOCK) {
++				rsp->hdr.Status = STATUS_NETWORK_SESSION_EXPIRED;
++				err = -EKEYEXPIRED;
++				goto out2;
++			}
++		}
++	}
++
+ 	if (work->next_smb2_rcv_hdr_off &&
+ 	    !has_file_id(req->VolatileFileId)) {
+ 		ksmbd_debug(SMB, "Compound request set FID = %llu\n",
+-- 
+2.56.1
+

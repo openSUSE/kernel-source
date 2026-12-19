@@ -1,0 +1,247 @@
+From: Jianbo Liu <jianbol@nvidia.com>
+Date: Thu, 26 Nov 2026 23:56:08 +0200
+Subject: [PATCH] net/mlx5e: Drain pending hardware event work before freeing
+ IPsec SA
+References: bsc#1012628
+Patch-mainline: 7.3.10
+Git-commit: c9852b827150972037028e893266d4de1058474d
+
+[ Upstream commit c9852b827150972037028e893266d4de1058474d ]
+
+mlx5e_ipsec_event() queues a per-event work item. This is untracked by
+the SA, so mlx5e_xfrm_free_state() cannot cancel it, potentially
+resulting in a use-after-free.
+
+Embed the work in sa_entry so SA destruction can cancel it. The event
+handler looks the SA up without a lock and a device flush frees the SA
+right after deleting it, so wait for a running handler before
+cancelling the work.
+
+Discovered by manual code inspection. Reproduced on ConnectX-7 (fw
+28.48.1000) under KASAN, with a 3 s delay added at the start of
+mlx5e_ipsec_handle_event() and the SAs flushed right after a soft
+limit event:
+
+  BUG: KASAN: slab-use-after-free in mlx5e_ipsec_handle_event
+
+With the fix the flush waits for the handler, no report.
+
+Fixes: 8c582ddfbb47 ("net/mlx5e: Handle hardware IPsec limits events")
+Signed-off-by: Jianbo Liu <jianbol@nvidia.com>
+Reviewed-by: Cosmin Ratiu <cratiu@nvidia.com>
+Signed-off-by: Tariq Toukan <tariqt@nvidia.com>
+Link: https://patch.msgid.link/20261126215614.792598-5-tariqt@nvidia.com
+Signed-off-by: Paolo Abeni <pabeni@redhat.com>
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+Signed-off-by: Jiri Slaby <jslaby@suse.cz>
+---
+ .../mellanox/mlx5/core/en_accel/ipsec.c       | 34 ++++++++++++++-----
+ .../mellanox/mlx5/core/en_accel/ipsec.h       |  5 +++
+ .../mlx5/core/en_accel/ipsec_offload.c        | 25 ++++----------
+ 3 files changed, 37 insertions(+), 27 deletions(-)
+
+diff --git a/drivers/net/ethernet/mellanox/mlx5/core/en_accel/ipsec.c b/drivers/net/ethernet/mellanox/mlx5/core/en_accel/ipsec.c
+index 5e43f514e3a2..4663fa37d000 100644
+--- a/drivers/net/ethernet/mellanox/mlx5/core/en_accel/ipsec.c
++++ b/drivers/net/ethernet/mellanox/mlx5/core/en_accel/ipsec.c
+@@ -42,6 +42,7 @@
+ #include "ipsec.h"
+ #include "ipsec_rxtx.h"
+ #include "en_rep.h"
++#include "lib/eq.h"
+ 
+ #define MLX5_IPSEC_RESCHED msecs_to_jiffies(1000)
+ #define MLX5E_IPSEC_TUNNEL_SA XA_MARK_1
+@@ -869,6 +870,8 @@ static int mlx5e_xfrm_add_state(struct net_device *dev,
+ 	if (err)
+ 		goto err_hw_ctx;
+ 
++	INIT_WORK(&sa_entry->event_work, mlx5e_ipsec_handle_event);
++
+ 	/* We use *_bh() variant because xfrm_timer_handler(), which runs
+ 	 * in softirq context, can reach our state delete logic and we need
+ 	 * xa_erase_bh() there.
+@@ -944,6 +947,9 @@ static void mlx5e_xfrm_free_state(struct net_device *dev, struct xfrm_state *x)
+ 	if (x->xso.flags & XFRM_DEV_OFFLOAD_FLAG_ACQ)
+ 		goto sa_entry_free;
+ 
++	mlx5_eq_synchronize_async_irq(ipsec->mdev);
++	cancel_work_sync(&sa_entry->event_work);
++
+ 	if (sa_entry->work)
+ 		cancel_work_sync(&sa_entry->work->work);
+ 
+@@ -1002,10 +1008,13 @@ static int mlx5e_ipsec_netevent_event(struct notifier_block *nb,
+ 
+ void mlx5e_ipsec_init(struct mlx5e_priv *priv)
+ {
++	u32 caps = mlx5_ipsec_device_caps(priv->mdev);
++	bool pkt_offload = caps & MLX5_IPSEC_CAP_PACKET_OFFLOAD;
++	bool tunnel = caps & MLX5_IPSEC_CAP_TUNNEL;
+ 	struct mlx5e_ipsec *ipsec;
+ 	int ret = -ENOMEM;
+ 
+-	if (!mlx5_ipsec_device_caps(priv->mdev)) {
++	if (!caps) {
+ 		netdev_dbg(priv->netdev, "Not an IPSec offload device\n");
+ 		return;
+ 	}
+@@ -1022,18 +1031,22 @@ void mlx5e_ipsec_init(struct mlx5e_priv *priv)
+ 	if (!ipsec->wq)
+ 		goto err_wq;
+ 
+-	if (mlx5_ipsec_device_caps(priv->mdev) &
+-	    MLX5_IPSEC_CAP_PACKET_OFFLOAD) {
++	if (pkt_offload) {
+ 		ret = mlx5e_ipsec_aso_init(ipsec);
+ 		if (ret)
+ 			goto err_aso;
++
++		ipsec->nb.notifier_call = mlx5e_ipsec_event;
++		ret = mlx5_notifier_register(priv->mdev, &ipsec->nb);
++		if (ret)
++			goto clear_aso;
+ 	}
+ 
+-	if (mlx5_ipsec_device_caps(priv->mdev) & MLX5_IPSEC_CAP_TUNNEL) {
++	if (tunnel) {
+ 		ipsec->netevent_nb.notifier_call = mlx5e_ipsec_netevent_event;
+ 		ret = register_netevent_notifier(&ipsec->netevent_nb);
+ 		if (ret)
+-			goto clear_aso;
++			goto err_notifier;
+ 	}
+ 
+ 	ipsec->is_uplink_rep = mlx5e_is_uplink_rep(priv);
+@@ -1047,10 +1060,13 @@ void mlx5e_ipsec_init(struct mlx5e_priv *priv)
+ 	return;
+ 
+ err_fs_init:
+-	if (mlx5_ipsec_device_caps(priv->mdev) & MLX5_IPSEC_CAP_TUNNEL)
++	if (tunnel)
+ 		unregister_netevent_notifier(&ipsec->netevent_nb);
++err_notifier:
++	if (pkt_offload)
++		mlx5_notifier_unregister(priv->mdev, &ipsec->nb);
+ clear_aso:
+-	if (mlx5_ipsec_device_caps(priv->mdev) & MLX5_IPSEC_CAP_PACKET_OFFLOAD)
++	if (pkt_offload)
+ 		mlx5e_ipsec_aso_cleanup(ipsec);
+ err_aso:
+ 	destroy_workqueue(ipsec->wq);
+@@ -1073,8 +1089,10 @@ void mlx5e_ipsec_cleanup(struct mlx5e_priv *priv)
+ 		ipsec->netevent_nb.notifier_call = NULL;
+ 	}
+ 	if (ipsec->aso)
+-		mlx5e_ipsec_aso_cleanup(ipsec);
++		mlx5_notifier_unregister(ipsec->mdev, &ipsec->nb);
+ 	destroy_workqueue(ipsec->wq);
++	if (ipsec->aso)
++		mlx5e_ipsec_aso_cleanup(ipsec);
+ 	kfree(ipsec);
+ 	priv->ipsec = NULL;
+ }
+diff --git a/drivers/net/ethernet/mellanox/mlx5/core/en_accel/ipsec.h b/drivers/net/ethernet/mellanox/mlx5/core/en_accel/ipsec.h
+index 9bbcd9e4c319..6c17bd997a0c 100644
+--- a/drivers/net/ethernet/mellanox/mlx5/core/en_accel/ipsec.h
++++ b/drivers/net/ethernet/mellanox/mlx5/core/en_accel/ipsec.h
+@@ -37,6 +37,7 @@
+ #include <linux/mlx5/device.h>
+ #include <net/xfrm.h>
+ #include <linux/idr.h>
++#include <linux/workqueue.h>
+ #include "lib/aso.h"
+ #include "lib/devcom.h"
+ 
+@@ -286,6 +287,7 @@ struct mlx5e_ipsec_sa_entry {
+ 	struct mlx5e_ipsec_rule ipsec_rule;
+ 	struct mlx5e_ipsec_work *work;
+ 	struct mlx5e_ipsec_dwork *dwork;
++	struct work_struct event_work;
+ 	struct mlx5e_ipsec_limits limits;
+ 	u8 ctx[MLX5_ST_SZ_BYTES(ipsec_aso)];
+ };
+@@ -332,6 +334,9 @@ void mlx5_accel_esp_modify_xfrm(struct mlx5e_ipsec_sa_entry *sa_entry,
+ 
+ int mlx5e_ipsec_aso_init(struct mlx5e_ipsec *ipsec);
+ void mlx5e_ipsec_aso_cleanup(struct mlx5e_ipsec *ipsec);
++void mlx5e_ipsec_handle_event(struct work_struct *work);
++int mlx5e_ipsec_event(struct notifier_block *nb, unsigned long event,
++		      void *data);
+ 
+ int mlx5e_ipsec_aso_query(struct mlx5e_ipsec_sa_entry *sa_entry,
+ 			  struct mlx5_wqe_aso_ctrl_seg *data);
+diff --git a/drivers/net/ethernet/mellanox/mlx5/core/en_accel/ipsec_offload.c b/drivers/net/ethernet/mellanox/mlx5/core/en_accel/ipsec_offload.c
+index 145677ce9640..1f03465762e0 100644
+--- a/drivers/net/ethernet/mellanox/mlx5/core/en_accel/ipsec_offload.c
++++ b/drivers/net/ethernet/mellanox/mlx5/core/en_accel/ipsec_offload.c
+@@ -438,11 +438,10 @@ static void mlx5e_ipsec_handle_limits(struct mlx5e_ipsec_sa_entry *sa_entry)
+ 	}
+ }
+ 
+-static void mlx5e_ipsec_handle_event(struct work_struct *_work)
++void mlx5e_ipsec_handle_event(struct work_struct *work)
+ {
+-	struct mlx5e_ipsec_work *work =
+-		container_of(_work, struct mlx5e_ipsec_work, work);
+-	struct mlx5e_ipsec_sa_entry *sa_entry = work->data;
++	struct mlx5e_ipsec_sa_entry *sa_entry =
++		container_of(work, struct mlx5e_ipsec_sa_entry, event_work);
+ 	struct mlx5_accel_esp_xfrm_attrs tmp = {};
+ 	struct mlx5_accel_esp_xfrm_attrs *attrs;
+ 	bool need_modify = false;
+@@ -471,16 +470,14 @@ static void mlx5e_ipsec_handle_event(struct work_struct *_work)
+ 	spin_unlock_bh(&sa_entry->x->lock);
+ 	if (need_modify)
+ 		mlx5_accel_esp_modify_xfrm(sa_entry, &tmp);
+-	kfree(work);
+ }
+ 
+-static int mlx5e_ipsec_event(struct notifier_block *nb, unsigned long event,
+-			     void *data)
++int mlx5e_ipsec_event(struct notifier_block *nb, unsigned long event,
++		      void *data)
+ {
+ 	struct mlx5e_ipsec *ipsec = container_of(nb, struct mlx5e_ipsec, nb);
+ 	struct mlx5e_ipsec_sa_entry *sa_entry;
+ 	struct mlx5_eqe_obj_change *object;
+-	struct mlx5e_ipsec_work *work;
+ 	struct mlx5_eqe *eqe = data;
+ 	u16 type;
+ 
+@@ -497,14 +494,7 @@ static int mlx5e_ipsec_event(struct notifier_block *nb, unsigned long event,
+ 	if (!sa_entry)
+ 		return NOTIFY_DONE;
+ 
+-	work = kmalloc_obj(*work, GFP_ATOMIC);
+-	if (!work)
+-		return NOTIFY_DONE;
+-
+-	INIT_WORK(&work->work, mlx5e_ipsec_handle_event);
+-	work->data = sa_entry;
+-
+-	queue_work(ipsec->wq, &work->work);
++	queue_work(ipsec->wq, &sa_entry->event_work);
+ 	return NOTIFY_OK;
+ }
+ 
+@@ -536,8 +526,6 @@ int mlx5e_ipsec_aso_init(struct mlx5e_ipsec *ipsec)
+ 	}
+ 
+ 	spin_lock_init(&aso->lock);
+-	ipsec->nb.notifier_call = mlx5e_ipsec_event;
+-	mlx5_notifier_register(mdev, &ipsec->nb);
+ 
+ 	ipsec->aso = aso;
+ 	return 0;
+@@ -559,7 +547,6 @@ void mlx5e_ipsec_aso_cleanup(struct mlx5e_ipsec *ipsec)
+ 	aso = ipsec->aso;
+ 	pdev = mlx5_core_dma_dev(mdev);
+ 
+-	mlx5_notifier_unregister(mdev, &ipsec->nb);
+ 	mlx5_aso_destroy(aso->aso);
+ 	dma_unmap_single(pdev, aso->dma_addr, sizeof(aso->ctx),
+ 			 DMA_BIDIRECTIONAL);
+-- 
+2.56.1
+
