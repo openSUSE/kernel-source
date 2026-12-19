@@ -1,0 +1,159 @@
+From: Emil Tsalapatis <emil@etsalapatis.com>
+Date: Mon, 9 Nov 2026 18:16:10 +0000
+Subject: [PATCH] bpf: Use dedicated workqueue for freeing BPF programs
+References: bsc#1258210
+Patch-mainline: 6.18.69
+Git-commit: bd59a58663895778da607fd02a8f17a93db97d16
+
+[ Upstream commit bd59a58663895778da607fd02a8f17a93db97d16 ]
+
+BPF program freeing currently runs from the system workqueue. With BPF
+program pack allocations, freeing the last program in a pack can take
+pack_mutex and call into execmem/vmalloc code to change page permissions.
+That path may queue a vmalloc purge helper to the same CPU and wait for it
+to finish.
+
+If enough other BPF program free workers are already active on that CPU,
+they can all block on pack_mutex and consume the system workqueue active
+slots. The worker holding pack_mutex then waits for the vmalloc purge work,
+but that purge work cannot run because the queue is full of pack_mutex
+waiters:
+
+[   24.646667] INFO: task kworker/0:4:1291 blocked for more than 10 seconds.
+[   24.646669]       Not tainted 7.3.0-00001-gdeaa120a9b25-dirty #11
+[   24.646670] "echo 0 > /proc/sys/kernel/hung_task_timeout_secs" disables this message.
+[   24.646671] task:kworker/0:4     state:D stack:0     pid:1291  tgid:1291  ppid:2      task_flags:0x4208060 flags:0x00080000
+[   24.646675] Workqueue: events bpf_prog_free_deferred
+[   24.646678] Call Trace:
+[   24.646680]  <TASK>
+[   24.646686]  __schedule+0x5bc/0x1430
+[   24.646702]  schedule+0x3f/0x100
+[   24.646706]  schedule_timeout+0x106/0x110
+[   24.646711]  ? srso_alias_return_thunk+0x5/0xfbef5
+[   24.646713]  ? mark_held_locks+0x49/0x80
+[   24.646720]  ? srso_alias_return_thunk+0x5/0xfbef5
+[   24.646723]  ? lockdep_hardirqs_on_prepare+0xdc/0x190
+[   24.646726]  ? srso_alias_return_thunk+0x5/0xfbef5
+[   24.646732]  __wait_for_common+0xc1/0x1d0
+[   24.646735]  ? __pfx_schedule_timeout+0x10/0x10
+[   24.646748]  ? __flush_work+0x1f8/0x550
+[   24.646751]  __flush_work+0x309/0x550
+[   24.646759]  ? __pfx_wq_barrier_func+0x10/0x10
+[   24.646783]  __purge_vmap_area_lazy+0x3e4/0x440
+[   24.646796]  _vm_unmap_aliases+0x2d5/0x330
+[   24.646810]  change_page_attr_set_clr+0xb9/0x580
+[   24.646817]  ? srso_alias_return_thunk+0x5/0xfbef5
+[   24.646833]  set_memory_nx+0x3b/0x50
+[   24.646838]  __execmem_cache_free+0x35/0xb0
+[   24.646848]  execmem_free+0x98/0x160
+[   24.646864]  bpf_prog_pack_free+0x152/0x190
+[   24.646871]  bpf_jit_binary_pack_free+0x17/0x90
+[   24.646876]  bpf_jit_free+0x5e/0x130
+[   24.646882]  process_one_work+0x289/0x790
+[   24.646886]  ? srso_alias_return_thunk+0x5/0xfbef5
+[   24.646888]  ? srso_alias_return_thunk+0x5/0xfbef5
+[   24.646902]  worker_thread+0x1b3/0x370
+[   24.646908]  ? __pfx_worker_thread+0x10/0x10
+[   24.646911]  kthread+0xf7/0x130
+[   24.646914]  ? __pfx_kthread+0x10/0x10
+[   24.646920]  ret_from_fork+0x293/0x300
+[   24.646923]  ? __pfx_kthread+0x10/0x10
+[   24.646927]  ret_from_fork_asm+0x1a/0x30
+[   24.646947]  </TASK>
+
+Move deferred freeing of BPF programs, program images, and trampoline
+images to a dedicated workqueue to avoid this deadlock.
+
+Fixes: 72210662c5a2 ("mm: vmalloc: offload free_vmap_area_lock lock")
+Reported-by: Andrii Nakryiko <andrii@kernel.org>
+Signed-off-by: Emil Tsalapatis <emil@etsalapatis.com>
+Signed-off-by: Alexei Starovoitov <ast@kernel.org>
+Link: https://patch.msgid.link/20261109181610.7027-1-emil@etsalapatis.com
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+Signed-off-by: Robert Frohl <rfrohl@suse.com>
+---
+ include/linux/bpf.h     |  1 +
+ kernel/bpf/core.c       | 20 ++++++++++++++++++--
+ kernel/bpf/trampoline.c |  2 +-
+ 3 files changed, 20 insertions(+), 3 deletions(-)
+
+diff --git a/include/linux/bpf.h b/include/linux/bpf.h
+index 551c36576ee9..68bf5bb5c2d4 100644
+--- a/include/linux/bpf.h
++++ b/include/linux/bpf.h
+@@ -65,6 +65,7 @@ extern spinlock_t btf_idr_lock;
+ extern struct kobject *btf_kobj;
+ extern struct bpf_mem_alloc bpf_global_ma, bpf_global_percpu_ma;
+ extern bool bpf_global_ma_set;
++extern struct workqueue_struct *bpf_prog_free_wq __ro_after_init;
+ 
+ typedef u64 (*bpf_callback_t)(u64, u64, u64, u64, u64);
+ typedef int (*bpf_iter_init_seq_priv_t)(void *private_data,
+diff --git a/kernel/bpf/core.c b/kernel/bpf/core.c
+index 415fe448395e..867fb7636d15 100644
+--- a/kernel/bpf/core.c
++++ b/kernel/bpf/core.c
+@@ -23,6 +23,7 @@
+ #include <linux/skbuff.h>
+ #include <linux/static_call.h>
+ #include <linux/vmalloc.h>
++#include <linux/workqueue.h>
+ #include <linux/prandom.h>
+ #include <linux/bpf.h>
+ #include <linux/btf.h>
+@@ -2973,6 +2974,17 @@ static void bpf_free_used_btfs(struct bpf_prog_aux *aux)
+ 	kfree(aux->used_btfs);
+ }
+ 
++struct workqueue_struct *bpf_prog_free_wq __ro_after_init;
++
++static int __init bpf_prog_free_wq_init(void)
++{
++	bpf_prog_free_wq = alloc_workqueue("bpf_prog_free", WQ_PERCPU, 1);
++	if (!bpf_prog_free_wq)
++		panic("Failed to allocate BPF program free workqueue\n");
++	return 0;
++}
++early_initcall(bpf_prog_free_wq_init);
++
+ static void bpf_prog_free_images(struct work_struct *work)
+ {
+ 	struct bpf_prog_aux *aux;
+@@ -3028,7 +3040,7 @@ static void bpf_prog_free_deferred(struct work_struct *work)
+ 	/* The symbols are looked up under rcu_read_lock() */
+ 	INIT_RCU_WORK(&aux->rwork, bpf_prog_free_images);
+ 	if (ksyms)
+-		queue_rcu_work(system_percpu_wq, &aux->rwork);
++		queue_rcu_work(bpf_prog_free_wq, &aux->rwork);
+ 	else
+ 		bpf_prog_free_images(&aux->rwork.work);
+ }
+@@ -3041,7 +3053,11 @@ void bpf_prog_free(struct bpf_prog *fp)
+ 		bpf_prog_put(aux->dst_prog);
+ 	bpf_token_put(aux->token);
+ 	INIT_WORK(&aux->work, bpf_prog_free_deferred);
+-	schedule_work(&aux->work);
++	/*
++	 * Free BPF programs on a dedicated workqueue to avoid blocking or slowing
++	 * down the system workqueue.
++	 */
++	queue_work(bpf_prog_free_wq, &aux->work);
+ }
+ EXPORT_SYMBOL_GPL(bpf_prog_free);
+ 
+diff --git a/kernel/bpf/trampoline.c b/kernel/bpf/trampoline.c
+index 98704c030a20..019d3e9c6af8 100644
+--- a/kernel/bpf/trampoline.c
++++ b/kernel/bpf/trampoline.c
+@@ -281,7 +281,7 @@ static void __bpf_tramp_image_put_rcu(struct rcu_head *rcu)
+ 
+ 	im = container_of(rcu, struct bpf_tramp_image, rcu);
+ 	INIT_WORK(&im->work, __bpf_tramp_image_put_deferred);
+-	schedule_work(&im->work);
++	queue_work(bpf_prog_free_wq, &im->work);
+ }
+ 
+ /* callback, fexit step 2. Called after percpu_ref_kill confirms. */
+-- 
+2.56.0
+
