@@ -1,5 +1,5 @@
 # The version of the main tarball to use
-SRCVERSION=7.4-769-g64d0b2eb8742
+SRCVERSION=7.4-4179-gc912c0c963de
 # variant of the kernel-source package, either empty or "-rt"
 VARIANT=-vanilla
 # Set to 1 to use the variant kernel for kernel-obs-build
